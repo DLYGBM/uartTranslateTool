@@ -163,6 +163,8 @@ class TransferResult:
     files: list[str] = field(default_factory=list)
     bytes_transferred: int = 0
     message: str = "完成"
+    #: 传输耗时（秒），由 TransferWorker 在会话结束时填写。
+    duration: float = 0.0
 
 
 ProgressCallback = Callable[[Progress], None]
@@ -253,6 +255,39 @@ def format_eta(done: int, total: int, speed: float) -> str:
     if total <= 0 or speed <= 0:
         return "--:--"
     return human_time(max(0.0, (total - done) / speed))
+
+
+def format_duration(seconds: float) -> str:
+    """把秒数写成“7.2 秒 / 1 分 05 秒 / 1 小时 12 分”。"""
+    if not math.isfinite(seconds) or seconds < 0:
+        return "--"
+    if seconds < 10:
+        return f"{seconds:.1f} 秒"
+    if seconds < 60:
+        return f"{seconds:.0f} 秒"
+    total = int(round(seconds))
+    if total < 3600:
+        return f"{total // 60} 分 {total % 60:02d} 秒"
+    return f"{total // 3600} 小时 {(total % 3600) // 60} 分"
+
+
+def average_speed(result: TransferResult) -> float:
+    """平均速率（字节/秒）；数据不足时返回 0。"""
+    if result.duration <= 0 or result.bytes_transferred <= 0:
+        return 0.0
+    return result.bytes_transferred / result.duration
+
+
+def format_transfer_summary(result: TransferResult) -> str:
+    """完成提示：原始消息 + 用时 + 平均速率。"""
+    message = result.message or "传输完成"
+    if result.duration <= 0:
+        return message
+    parts = [message, f"用时 {format_duration(result.duration)}"]
+    speed = average_speed(result)
+    if speed > 0 and result.duration >= 0.05:
+        parts.append(f"平均 {human_speed(speed)}")
+    return "，".join(parts)
 
 
 def safe_filename(name: str) -> str:

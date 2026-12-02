@@ -34,7 +34,15 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ..core.common import Progress, TransferResult, format_eta, human_size, human_speed
+from ..core.common import (
+    Progress,
+    TransferResult,
+    average_speed,
+    format_duration,
+    format_eta,
+    human_size,
+    human_speed,
+)
 from ..core.protocols.tftp import TFTPServer
 from ..core.serial_transport import (
     MAX_BAUDRATE,
@@ -314,7 +322,13 @@ class TransferDialog(QDialog):
             self.open_dir_button.setVisible(True)
             self.open_dir_button.setEnabled(True)
         self.speed_label.setText(f"共 {human_size(result.bytes_transferred)}")
-        self.eta_label.setText("")
+        speed = average_speed(result)
+        summary = []
+        if result.duration > 0:
+            summary.append(f"用时 {format_duration(result.duration)}")
+        if speed > 0:
+            summary.append(f"平均 {human_speed(speed)}")
+        self.eta_label.setText("    ".join(summary))
         self.change_dir_button.setEnabled(False)
         self._set_close_button()
 

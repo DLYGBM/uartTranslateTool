@@ -2,6 +2,7 @@
 
 import os
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -19,6 +20,12 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QMessageBox, QTabWidget
 
 from serialtransfer.app import create_application
+from serialtransfer.core.common import (
+    TransferResult,
+    format_duration,
+    format_transfer_summary,
+)
+from serialtransfer.core.protocols.base import TransferSession
 from serialtransfer.core.protocols.kermit import KermitReceiver
 from serialtransfer.core.protocols.ymodem import YmodemReceiver
 from serialtransfer.core.protocols.zmodem import ZmodemReceiver
@@ -33,6 +40,7 @@ from serialtransfer.ui.dialogs import (
 )
 from serialtransfer.ui.main_window import MainWindow
 from serialtransfer.ui.terminal import TerminalView
+from serialtransfer.ui.workers import TransferWorker
 from tests.tmpdir import make_temp_dir, remove_temp_dir
 
 
@@ -106,6 +114,44 @@ class TestUI(unittest.TestCase):
         dialog = TransferDialog("Kermit 接收", destination=r"C:\received")
         self.assertIn(r"C:\received", dialog.path_label.text())
         self.assertFalse(dialog.path_label.isHidden())
+        dialog.close()
+
+    def test_duration_formatting(self):
+        self.assertEqual(format_duration(7.24), "7.2 秒")
+        self.assertEqual(format_duration(45), "45 秒")
+        self.assertEqual(format_duration(65), "1 分 05 秒")
+        self.assertEqual(format_duration(3725), "1 小时 2 分")
+
+        result = TransferResult(
+            ["a.bin"], 480 * 1024, "ZMODEM 接收完成：1 个文件，480.00 KB", duration=6.0
+        )
+        summary = format_transfer_summary(result)
+        self.assertIn("用时 6.0 秒", summary)
+        self.assertIn("平均 80.00 KB/s", summary)
+
+    def test_worker_reports_duration_and_speed(self):
+        """所有协议都通过 Worker 统计用时，界面无需各自实现。"""
+
+        class Dummy(TransferSession):
+            def run(self):
+                time.sleep(0.12)
+                return TransferResult([], 9600, "传输完成")
+
+        worker = TransferWorker(Dummy(None))
+        results = []
+        worker.succeeded.connect(results.append)
+        worker.run()
+        self.assertEqual(len(results), 1)
+        self.assertGreaterEqual(results[0].duration, 0.1)
+        summary = format_transfer_summary(results[0])
+        self.assertIn("用时", summary)
+        self.assertIn("平均", summary)
+
+    def test_transfer_dialog_success_shows_time(self):
+        dialog = TransferDialog("测试", destination=r"C:\received")
+        dialog._on_success(TransferResult([], 1024 * 1024, "完成", duration=4.0))
+        self.assertIn("用时 4.0 秒", dialog.eta_label.text())
+        self.assertIn("平均", dialog.eta_label.text())
         dialog.close()
 
     def test_serial_settings(self):

@@ -24,7 +24,7 @@ from PyQt6.QtWidgets import (
 )
 
 from .. import __app_name__, __version__
-from ..core.common import TransferResult, human_size
+from ..core.common import TransferResult, format_transfer_summary, human_size
 from ..core.protocols.ascii import AsciiSender, BinarySender, RawReceiver
 from ..core.protocols.kermit import KermitReceiver, KermitSender
 from ..core.protocols.xmodem import XmodemReceiver, XmodemSender
@@ -606,7 +606,7 @@ class MainWindow(QMainWindow):
         self.status_hint.setText("就绪")
 
     def _on_session_success(self, result: TransferResult) -> None:
-        self.terminal.append_message(result.message or "传输完成", "#22C55E")
+        self.terminal.append_message(format_transfer_summary(result), "#22C55E")
 
     def _on_session_failed(self, message: str) -> None:
         short = message.splitlines()[0] if message else "未知错误"
