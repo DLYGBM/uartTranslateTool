@@ -1,0 +1,827 @@
+"""各种对话框：串口设置、传输进度、ZMODEM 上传列表、TFTP、选项。"""
+
+from __future__ import annotations
+
+import os
+import time
+from typing import Optional
+
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QIntValidator
+from PyQt6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QSpinBox,
+    QTabWidget,
+    QTextBrowser,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..core.common import Progress, TransferResult, format_eta, human_size, human_speed
+from ..core.protocols.tftp import TFTPServer
+from ..core.serial_transport import (
+    MAX_BAUDRATE,
+    MIN_BAUDRATE,
+    STANDARD_BAUDRATES,
+    SerialConfig,
+    available_ports,
+    validate_baudrate,
+)
+
+
+class SerialSettingsDialog(QDialog):
+    def __init__(self, config: SerialConfig, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("串口设置")
+        self.setMinimumWidth(420)
+        self._config = config
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+
+        port_row = QHBoxLayout()
+        self.port_combo = QComboBox()
+        self.port_combo.setMinimumWidth(260)
+        self.refresh_button = QPushButton("刷新")
+        self.refresh_button.clicked.connect(self.refresh_ports)
+        port_row.addWidget(self.port_combo, 1)
+        port_row.addWidget(self.refresh_button)
+        form.addRow("串口", port_row)
+
+        self.baud_combo = QComboBox()
+        self.baud_combo.setEditable(True)
+        self.baud_combo.setValidator(QIntValidator(MIN_BAUDRATE, MAX_BAUDRATE, self))
+        self.baud_combo.setToolTip(
+            f"{MIN_BAUDRATE} ～ {MAX_BAUDRATE:,} bps，可直接输入"
+        )
+        for baud in STANDARD_BAUDRATES:
+            self.baud_combo.addItem(str(baud))
+        self.baud_combo.setCurrentText(str(config.baudrate))
+        form.addRow("波特率", self.baud_combo)
+
+        self.databits_combo = QComboBox()
+        for value in (5, 6, 7, 8):
+            self.databits_combo.addItem(str(value), value)
+        self.databits_combo.setCurrentText(str(config.bytesize))
+        form.addRow("数据位", self.databits_combo)
+
+        self.parity_combo = QComboBox()
+        for label, value in (("无 (None)", "N"), ("偶校验 (Even)", "E"), ("奇校验 (Odd)", "O"),
+                             ("Mark", "M"), ("Space", "S")):
+            self.parity_combo.addItem(label, value)
+        index = self.parity_combo.findData(config.parity.upper())
+        self.parity_combo.setCurrentIndex(max(0, index))
+        form.addRow("校验位", self.parity_combo)
+
+        self.stopbits_combo = QComboBox()
+        for label, value in (("1", 1.0), ("1.5", 1.5), ("2", 2.0)):
+            self.stopbits_combo.addItem(label, value)
+        index = self.stopbits_combo.findData(float(config.stopbits))
+        self.stopbits_combo.setCurrentIndex(max(0, index))
+        form.addRow("停止位", self.stopbits_combo)
+
+        self.flow_combo = QComboBox()
+        for label, value in (("无", "none"), ("硬件 RTS/CTS", "rtscts"),
+                             ("软件 XON/XOFF", "xonxoff")):
+            self.flow_combo.addItem(label, value)
+        index = self.flow_combo.findData(config.flow)
+        self.flow_combo.setCurrentIndex(max(0, index))
+        form.addRow("流控制", self.flow_combo)
+
+        self.dtr_check = QCheckBox("打开串口时拉高 DTR")
+        self.dtr_check.setChecked(bool(config.dtr if config.dtr is not None else True))
+        self.rts_check = QCheckBox("打开串口时拉高 RTS")
+        self.rts_check.setChecked(bool(config.rts if config.rts is not None else True))
+        form.addRow("", self.dtr_check)
+        form.addRow("", self.rts_check)
+        layout.addLayout(form)
+
+        hint = QLabel(
+            "提示：CH340 通常使用 115200 8N1、无流控制，最高约 2 Mbps；"
+            "15 Mbps 需要串口芯片和驱动支持。修改设置后需重新连接生效。"
+        )
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("确定")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.refresh_ports()
+        self._select_port(config.port)
+
+    def refresh_ports(self) -> None:
+        current = self.port_combo.currentData() or self._config.port
+        self.port_combo.clear()
+        ports = available_ports()
+        for device, desc in ports:
+            self.port_combo.addItem(f"{device}  —  {desc}", device)
+        if current and self.port_combo.findData(current) < 0:
+            self.port_combo.addItem(f"{current}  —  当前保存（未检测到）", current)
+        if not ports and not current:
+            self.port_combo.addItem("未检测到串口", "")
+        self._select_port(current)
+
+    def _select_port(self, device: str) -> None:
+        index = self.port_combo.findData(device)
+        if index >= 0:
+            self.port_combo.setCurrentIndex(index)
+
+    def _on_accept(self) -> None:
+        if not self.port_combo.currentData():
+            QMessageBox.warning(self, "串口设置", "请先选择一个串口。")
+            return
+        try:
+            baud = int(self.baud_combo.currentText())
+        except ValueError:
+            QMessageBox.warning(self, "串口设置", "请输入有效的波特率。")
+            return
+        try:
+            validate_baudrate(baud)
+        except ValueError as exc:
+            QMessageBox.warning(self, "串口设置", str(exc))
+            return
+        self.accept()
+
+    def get_config(self) -> SerialConfig:
+        baud = validate_baudrate(int(self.baud_combo.currentText()))
+        return SerialConfig(
+            port=self.port_combo.currentData() or "",
+            baudrate=baud,
+            bytesize=int(self.databits_combo.currentData()),
+            parity=self.parity_combo.currentData(),
+            stopbits=float(self.stopbits_combo.currentData()),
+            flow=self.flow_combo.currentData(),
+            dtr=self.dtr_check.isChecked(),
+            rts=self.rts_check.isChecked(),
+        )
+
+
+class TransferDialog(QDialog):
+    """非模态传输进度窗口。"""
+
+    def __init__(self, title: str, parent=None, destination: str = "") -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setModal(False)
+        self.setMinimumWidth(540)
+        self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
+        self.worker = None
+        self.running = False
+        self._saw_result = False
+        self.destination = destination
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+        self.file_label = QLabel("准备传输…")
+        font = QFont()
+        font.setPointSize(10)
+        font.setBold(True)
+        self.file_label.setFont(font)
+        self.file_label.setWordWrap(True)
+        layout.addWidget(self.file_label)
+
+        self.status_label = QLabel("")
+        self.status_label.setObjectName("muted")
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+
+        self.path_label = QLabel("")
+        self.path_label.setObjectName("muted")
+        self.path_label.setWordWrap(True)
+        self.path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.path_label.setVisible(bool(destination))
+        if destination:
+            self.path_label.setText(f"保存位置：{destination}")
+        layout.addWidget(self.path_label)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 1000)
+        self.progress.setValue(0)
+        layout.addWidget(self.progress)
+
+        info_row = QHBoxLayout()
+        self.speed_label = QLabel("")
+        self.speed_label.setObjectName("muted")
+        self.eta_label = QLabel("")
+        self.eta_label.setObjectName("muted")
+        info_row.addWidget(self.speed_label)
+        info_row.addStretch(1)
+        info_row.addWidget(self.eta_label)
+        layout.addLayout(info_row)
+
+        button_row = QHBoxLayout()
+        button_row.addStretch(1)
+        self.button = QPushButton("取消")
+        self.button.setObjectName("danger")
+        self.button.clicked.connect(self._cancel_or_close)
+        button_row.addWidget(self.button)
+        layout.addLayout(button_row)
+
+    def bind(self, worker) -> None:
+        self.worker = worker
+        self.running = True
+        worker.progress.connect(self._on_progress)
+        worker.succeeded.connect(self._on_success)
+        worker.failed.connect(self._on_failed)
+        worker.cancelled.connect(self._on_cancelled)
+
+    def start(self) -> None:
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _on_progress(self, progress: Progress) -> None:
+        if progress.filename and progress.filename != self.file_label.text():
+            suffix = ""
+            if progress.count > 1:
+                suffix = f"  （第 {progress.index}/{progress.count} 个）"
+            self.file_label.setText(progress.filename + suffix)
+        if progress.total > 0:
+            self.progress.setRange(0, 1000)
+            self.progress.setValue(int(progress.percent * 10))
+        else:
+            self.progress.setRange(0, 0)
+        self.status_label.setText(progress.message or "传输中…")
+        self.speed_label.setText(human_speed(progress.bytes_per_second) if progress.bytes_per_second else "")
+        if progress.total > 0:
+            self.eta_label.setText(
+                f"{human_size(progress.transferred)} / {human_size(progress.total)}"
+                f"    剩余 {format_eta(progress.transferred, progress.total, progress.bytes_per_second)}"
+            )
+        else:
+            self.eta_label.setText(f"已接收 {human_size(progress.transferred)}")
+
+    def _on_success(self, result: TransferResult) -> None:
+        self._finish()
+        self.progress.setRange(0, 1000)
+        self.progress.setValue(1000)
+        self.status_label.setStyleSheet("")
+        self.status_label.setText(result.message or "传输完成")
+        self.file_label.setText("传输完成")
+        if result.files and self.destination:
+            shown = result.files[0] if len(result.files) == 1 else os.path.dirname(result.files[0])
+            self.path_label.setText(f"已保存：{shown}")
+            self.path_label.setToolTip("\n".join(result.files))
+            self.path_label.setVisible(True)
+        self.speed_label.setText(f"共 {human_size(result.bytes_transferred)}")
+        self.eta_label.setText("")
+        self._set_close_button()
+
+    def _on_failed(self, message: str) -> None:
+        self._finish()
+        self.progress.setRange(0, 1000)
+        self.status_label.setStyleSheet("color: #B91C1C;")
+        self.status_label.setText(f"传输失败：{message}")
+        self.file_label.setText("传输失败")
+        self._set_close_button()
+
+    def _on_cancelled(self) -> None:
+        self._finish()
+        self.status_label.setStyleSheet("color: #B45309;")
+        self.status_label.setText("传输已取消")
+        self.file_label.setText("已取消")
+        self._set_close_button()
+
+    def _set_close_button(self) -> None:
+        self.button.setObjectName("")
+        self.button.setText("关闭")
+        self.button.setEnabled(True)
+        self.button.style().unpolish(self.button)
+        self.button.style().polish(self.button)
+
+    def _finish(self) -> None:
+        self.running = False
+        self._saw_result = True
+        self.button.setEnabled(True)
+        self.button.style().unpolish(self.button)
+        self.button.style().polish(self.button)
+
+    def _cancel_or_close(self) -> None:
+        if self.running:
+            self.button.setEnabled(False)
+            self.button.setText("正在取消…")
+            self.status_label.setText("正在取消，请稍候…")
+            if self.worker is not None:
+                self.worker.cancel()
+        else:
+            self.accept()
+
+    def closeEvent(self, event) -> None:
+        if self.running:
+            self._cancel_or_close()
+            event.ignore()
+        else:
+            event.accept()
+
+
+class ZmodemUploadDialog(QDialog):
+    def __init__(self, paths: list[str], remote_command: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("ZMODEM 上传列表")
+        self.setMinimumSize(660, 460)
+        self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
+        self.setAcceptDrops(True)
+        self.paths: list[str] = []
+        self.remote_command = remote_command
+
+        layout = QVBoxLayout(self)
+        title = QLabel("待上传文件（按列表顺序发送）")
+        title.setObjectName("statusStrong")
+        layout.addWidget(title)
+
+        body = QHBoxLayout()
+        self.list_widget = QListWidget()
+        self.list_widget.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
+        body.addWidget(self.list_widget, 1)
+
+        buttons = QVBoxLayout()
+        add_btn = QPushButton("添加文件…")
+        add_btn.clicked.connect(self._add_files)
+        remove_btn = QPushButton("移除")
+        remove_btn.clicked.connect(self._remove_selected)
+        clear_btn = QPushButton("清空")
+        clear_btn.clicked.connect(self._clear)
+        up_btn = QPushButton("上移")
+        up_btn.clicked.connect(lambda: self._move(-1))
+        down_btn = QPushButton("下移")
+        down_btn.clicked.connect(lambda: self._move(1))
+        for btn in (add_btn, remove_btn, clear_btn, up_btn, down_btn):
+            btn.setMinimumWidth(96)
+            buttons.addWidget(btn)
+        buttons.addStretch(1)
+        body.addLayout(buttons)
+        layout.addLayout(body, 1)
+
+        self.total_label = QLabel("")
+        self.total_label.setObjectName("muted")
+        layout.addWidget(self.total_label)
+
+        hint = QLabel(
+            "点击“开始上传”后，本机立即发起 ZMODEM。两端都运行本软件时，对端会自动接收，"
+            "不需要在对端输入 rz；若对端是 Linux shell，可在下方填写 rz -y。"
+        )
+        hint.setWordWrap(True)
+        hint.setObjectName("hint")
+        layout.addWidget(hint)
+
+        form = QFormLayout()
+        self.command_edit = QLineEdit(remote_command)
+        self.command_edit.setPlaceholderText("可选，例如：rz -y  （对端是本软件时留空）")
+        form.addRow("远端启动命令", self.command_edit)
+        layout.addLayout(form)
+
+        bottom = QHBoxLayout()
+        bottom.addStretch(1)
+        cancel = QPushButton("取消")
+        cancel.clicked.connect(self.reject)
+        self.start_button = QPushButton("开始上传")
+        self.start_button.setObjectName("primary")
+        self.start_button.clicked.connect(self._start)
+        bottom.addWidget(cancel)
+        bottom.addWidget(self.start_button)
+        layout.addLayout(bottom)
+
+        for path in paths:
+            self._append(path)
+        self._update_total()
+
+    def _append(self, path: str) -> None:
+        if not os.path.isfile(path):
+            return
+        if path in self.paths:
+            return
+        self.paths.append(path)
+        size = os.path.getsize(path)
+        item = QListWidgetItem(f"{os.path.basename(path)}    ({human_size(size)})")
+        item.setData(Qt.ItemDataRole.UserRole, path)
+        item.setToolTip(path)
+        self.list_widget.addItem(item)
+
+    def _add_files(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(self, "选择要上传的文件", "", "所有文件 (*.*)")
+        for path in files:
+            self._append(path)
+        self._update_total()
+
+    def _remove_selected(self) -> None:
+        row = self.list_widget.currentRow()
+        if row < 0:
+            return
+        self.list_widget.takeItem(row)
+        del self.paths[row]
+        self._update_total()
+
+    def _clear(self) -> None:
+        self.list_widget.clear()
+        self.paths.clear()
+        self._update_total()
+
+    def _move(self, delta: int) -> None:
+        row = self.list_widget.currentRow()
+        target = row + delta
+        if row < 0 or target < 0 or target >= len(self.paths):
+            return
+        self.paths[row], self.paths[target] = self.paths[target], self.paths[row]
+        item = self.list_widget.takeItem(row)
+        self.list_widget.insertItem(target, item)
+        self.list_widget.setCurrentRow(target)
+
+    def _update_total(self) -> None:
+        total = sum(os.path.getsize(p) for p in self.paths if os.path.isfile(p))
+        self.total_label.setText(f"共 {len(self.paths)} 个文件，合计 {human_size(total)}")
+        self.start_button.setEnabled(bool(self.paths))
+
+    def _start(self) -> None:
+        if not self.paths:
+            QMessageBox.warning(self, "ZMODEM 上传", "请先添加要上传的文件。")
+            return
+        missing = [p for p in self.paths if not os.path.isfile(p)]
+        if missing:
+            QMessageBox.warning(self, "ZMODEM 上传", "以下文件不存在：\n" + "\n".join(missing))
+            return
+        self.remote_command = self.command_edit.text().strip()
+        self.accept()
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event) -> None:
+        for url in event.mimeData().urls():
+            if url.isLocalFile():
+                self._append(url.toLocalFile())
+        self._update_total()
+        event.acceptProposedAction()
+
+
+class AsciiSendDialog(QDialog):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("发送 ASCII 文本")
+        self.setMinimumWidth(520)
+        self.path = ""
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+
+        row = QHBoxLayout()
+        self.path_edit = QLineEdit()
+        self.path_edit.setPlaceholderText("选择文本文件…")
+        browse = QPushButton("浏览…")
+        browse.clicked.connect(self._browse)
+        row.addWidget(self.path_edit, 1)
+        row.addWidget(browse)
+        form.addRow("文件", row)
+
+        self.newline_combo = QComboBox()
+        self.newline_combo.addItem("转换为 CRLF（Windows）", "crlf")
+        self.newline_combo.addItem("转换为 LF（Unix）", "lf")
+        self.newline_combo.addItem("不转换", "none")
+        form.addRow("换行符", self.newline_combo)
+
+        self.line_delay = QSpinBox()
+        self.line_delay.setRange(0, 5000)
+        self.line_delay.setSuffix(" ms")
+        self.line_delay.setValue(0)
+        form.addRow("每行延迟", self.line_delay)
+
+        self.char_delay = QSpinBox()
+        self.char_delay.setRange(0, 200)
+        self.char_delay.setSuffix(" ms")
+        self.char_delay.setValue(0)
+        form.addRow("每字符延迟", self.char_delay)
+        layout.addLayout(form)
+
+        hint = QLabel("发送文本时可加入延迟，避免对端处理不过来。")
+        hint.setObjectName("hint")
+        layout.addWidget(hint)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        cancel = QPushButton("取消")
+        cancel.clicked.connect(self.reject)
+        start = QPushButton("开始发送")
+        start.setObjectName("primary")
+        start.clicked.connect(self._start)
+        buttons.addWidget(cancel)
+        buttons.addWidget(start)
+        layout.addLayout(buttons)
+
+    def _browse(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择文本文件", "", "文本文件 (*.txt *.log *.ini *.cfg *.sh *.py);;所有文件 (*.*)"
+        )
+        if path:
+            self.path_edit.setText(path)
+
+    def _start(self) -> None:
+        path = self.path_edit.text().strip()
+        if not path or not os.path.isfile(path):
+            QMessageBox.warning(self, "发送 ASCII", "请选择有效的文件。")
+            return
+        self.path = path
+        self.accept()
+
+    def values(self) -> tuple[str, str, float, float]:
+        return (
+            self.path,
+            self.newline_combo.currentData(),
+            self.line_delay.value() / 1000.0,
+            self.char_delay.value() / 1000.0,
+        )
+
+
+class TftpDialog(QDialog):
+    log_message = pyqtSignal(str)
+
+    def __init__(self, root: str, port: int, allow_write: bool, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("TFTP 服务器")
+        self.setMinimumSize(640, 480)
+        self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
+        self.server: Optional[TFTPServer] = None
+        self.log_message.connect(self._append_log)
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        row = QHBoxLayout()
+        self.root_edit = QLineEdit(root)
+        browse = QPushButton("浏览…")
+        browse.clicked.connect(self._browse)
+        row.addWidget(self.root_edit, 1)
+        row.addWidget(browse)
+        form.addRow("根目录", row)
+
+        self.port_spin = QSpinBox()
+        self.port_spin.setRange(1, 65535)
+        self.port_spin.setValue(int(port))
+        form.addRow("UDP 端口", self.port_spin)
+
+        self.write_check = QCheckBox("允许设备上传（写入根目录）")
+        self.write_check.setChecked(allow_write)
+        form.addRow("", self.write_check)
+        layout.addLayout(form)
+
+        self.status_label = QLabel("未启动")
+        self.status_label.setObjectName("statusStrong")
+        layout.addWidget(self.status_label)
+
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(1000)
+        layout.addWidget(self.log_view, 1)
+
+        hint = QLabel("提示：设备与 Windows 服务器需网络互通，并在防火墙中放行所选 UDP 端口。")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        bottom = QHBoxLayout()
+        bottom.addStretch(1)
+        self.toggle_button = QPushButton("启动服务器")
+        self.toggle_button.setObjectName("primary")
+        self.toggle_button.clicked.connect(self._toggle)
+        close_button = QPushButton("关闭")
+        close_button.clicked.connect(self.accept)
+        bottom.addWidget(self.toggle_button)
+        bottom.addWidget(close_button)
+        layout.addLayout(bottom)
+
+    def _browse(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, "选择 TFTP 根目录", self.root_edit.text())
+        if path:
+            self.root_edit.setText(path)
+
+    def _toggle(self) -> None:
+        if self.server is not None:
+            self.server.stop()
+            self.server = None
+            self.toggle_button.setText("启动服务器")
+            self.status_label.setText("已停止")
+            self.status_label.setStyleSheet("color: #6B7280;")
+            return
+        root = self.root_edit.text().strip()
+        if not root:
+            QMessageBox.warning(self, "TFTP", "请选择根目录。")
+            return
+        try:
+            os.makedirs(root, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.critical(self, "TFTP", f"无法创建根目录：{exc}")
+            return
+        self.server = TFTPServer(
+            root=root,
+            port=self.port_spin.value(),
+            allow_write=self.write_check.isChecked(),
+            log=self.log_message.emit,
+        )
+        try:
+            self.server.start()
+        except OSError as exc:
+            self.server = None
+            QMessageBox.critical(self, "TFTP", f"启动失败：{exc}\n\n端口可能已被占用，请换一个端口。")
+            return
+        self.toggle_button.setText("停止服务器")
+        self.status_label.setText(
+            f"运行中：UDP {self.server.port}，根目录 {self.server.root}"
+        )
+        self.status_label.setStyleSheet("color: #047857;")
+
+    def _append_log(self, message: str) -> None:
+        self.log_view.appendPlainText(f"{time.strftime('%H:%M:%S')}  {message}")
+
+    def closeEvent(self, event) -> None:
+        if self.server is not None:
+            self.server.stop()
+            self.server = None
+        event.accept()
+
+
+class OptionsDialog(QDialog):
+    def __init__(self, options: dict, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("选项")
+        self.setMinimumSize(560, 430)
+        self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
+        self._options = dict(options)
+
+        layout = QVBoxLayout(self)
+        tabs = QTabWidget()
+        layout.addWidget(tabs, 1)
+
+        # 终端
+        terminal_tab = QWidget()
+        tform = QFormLayout(terminal_tab)
+        self.encoding_combo = QComboBox()
+        for label, value in (("UTF-8", "utf-8"), ("GBK", "gbk"), ("GB18030", "gb18030"),
+                             ("Latin-1", "latin-1")):
+            self.encoding_combo.addItem(label, value)
+        index = self.encoding_combo.findData(options.get("encoding", "utf-8"))
+        self.encoding_combo.setCurrentIndex(max(0, index))
+        tform.addRow("终端编码", self.encoding_combo)
+
+        self.font_size = QDoubleSpinBox()
+        self.font_size.setRange(8.0, 22.0)
+        self.font_size.setSingleStep(0.5)
+        self.font_size.setValue(float(options.get("font_size", 10.5)))
+        tform.addRow("终端字号", self.font_size)
+
+        self.local_echo = QCheckBox("本地回显（输入字符立即显示）")
+        self.local_echo.setChecked(bool(options.get("local_echo", False)))
+        tform.addRow("", self.local_echo)
+
+        self.strip_ansi = QCheckBox("过滤 ANSI 颜色/控制序列")
+        self.strip_ansi.setChecked(bool(options.get("strip_ansi", True)))
+        tform.addRow("", self.strip_ansi)
+        tabs.addTab(terminal_tab, "终端")
+
+        # ZMODEM
+        ztab = QWidget()
+        zform = QFormLayout(ztab)
+        self.auto_receive = QCheckBox("自动接收 ZMODEM（对端发起时自动开始，无需敲 rz）")
+        self.auto_receive.setChecked(bool(options.get("auto_receive", True)))
+        zform.addRow("", self.auto_receive)
+
+        row = QHBoxLayout()
+        self.download_dir = QLineEdit(options.get("download_dir", ""))
+        browse = QPushButton("浏览…")
+        browse.clicked.connect(self._browse_download)
+        row.addWidget(self.download_dir, 1)
+        row.addWidget(browse)
+        zform.addRow("默认接收目录", row)
+
+        self.overwrite = QCheckBox("同名文件直接覆盖（默认自动改名）")
+        self.overwrite.setChecked(bool(options.get("overwrite", False)))
+        zform.addRow("", self.overwrite)
+
+        self.handshake_timeout = QSpinBox()
+        self.handshake_timeout.setRange(5, 180)
+        self.handshake_timeout.setSuffix(" 秒")
+        self.handshake_timeout.setValue(int(options.get("handshake_timeout", 20)))
+        zform.addRow("ZMODEM 握手超时", self.handshake_timeout)
+
+        self.frame_size = QComboBox()
+        for value in (256, 512, 1024, 2048, 4096):
+            self.frame_size.addItem(str(value), value)
+        index = self.frame_size.findData(int(options.get("frame_size", 4096)))
+        self.frame_size.setCurrentIndex(max(0, index))
+        zform.addRow("ZMODEM 帧大小", self.frame_size)
+
+        self.remote_command = QLineEdit(options.get("remote_command", ""))
+        self.remote_command.setPlaceholderText("可选，例如 rz -y；对端是本软件时留空")
+        zform.addRow("默认远端命令", self.remote_command)
+        tabs.addTab(ztab, "ZMODEM")
+
+        # 说明
+        hint = QLabel(
+            "自动接收原理：接收端在终端空闲时检测 ZMODEM 的 ZRQINIT 帧，"
+            "检测到后自动回 ZRINIT 并进入接收状态。发送端点击“启动 Zmodem 上传”即可，"
+            "双方都不需要输入命令行。"
+        )
+        hint.setWordWrap(True)
+        hint.setObjectName("hint")
+        layout.addWidget(hint)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("确定")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _browse_download(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, "选择接收目录", self.download_dir.text())
+        if path:
+            self.download_dir.setText(path)
+
+    def values(self) -> dict:
+        result = dict(self._options)
+        result.update({
+            "encoding": self.encoding_combo.currentData(),
+            "font_size": self.font_size.value(),
+            "local_echo": self.local_echo.isChecked(),
+            "strip_ansi": self.strip_ansi.isChecked(),
+            "auto_receive": self.auto_receive.isChecked(),
+            "download_dir": self.download_dir.text().strip(),
+            "overwrite": self.overwrite.isChecked(),
+            "handshake_timeout": self.handshake_timeout.value(),
+            "frame_size": self.frame_size.currentData(),
+            "remote_command": self.remote_command.text().strip(),
+        })
+        return result
+
+
+class HelpDialog(QDialog):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("使用说明")
+        self.resize(700, 560)
+        layout = QVBoxLayout(self)
+        browser = QTextBrowser()
+        browser.setOpenExternalLinks(True)
+        browser.setHtml(
+            """
+            <h2>串口传输终端</h2>
+            <p>用于两台 Windows 机器通过 CH340 USB 串口（或任意串口）互传文件。</p>
+            <h3>第一次使用</h3>
+            <ol>
+              <li>安装 CH340 驱动，设备管理器中确认出现 COM 端口。</li>
+              <li>用杜邦线/串口线连接两端：TX↔RX、RX↔TX、GND↔GND（必要时接 3.3V/5V，注意电平）。</li>
+              <li>两端打开本软件，选择对应 COM 口，设置相同波特率（默认 115200 8N1），点击“连接”。</li>
+            </ol>
+            <h3>ZMODEM 上传（无需命令行）</h3>
+            <ol>
+              <li>接收端：保持终端打开，确认“工具 → 选项 → 自动接收 ZMODEM”已勾选。</li>
+              <li>发送端：把文件加入“ZMODEM 上传列表”，点击“启动 Zmodem 上传”。</li>
+              <li>接收端会自动检测并弹出接收进度，文件保存到设置的接收目录。</li>
+            </ol>
+            <p>如果对端是 Linux shell：在“ZMODEM 上传列表”的“远端启动命令”中填 <code>rz -y</code>，
+            程序会先自动发送该命令再开始。</p>
+            <h3>XMODEM / YMODEM</h3>
+            <p>接收端先点“接收 Xmodem/Ymodem”，发送端再点“发送 Xmodem/Ymodem”。
+            XMODEM 不携带文件名；YMODEM 支持多文件与文件名。</p>
+            <p>手动接收 Kermit / YMODEM / ZMODEM 时会先弹出目录选择框；
+            自动接收 ZMODEM 则直接保存到“选项”里的默认接收目录。</p>
+            <h3>TFTP</h3>
+            <p>“工具 → TFTP 服务器”，选择根目录和 UDP 端口（默认 69）。设备通过
+            <code>tftp -g -r 文件名 服务器IP</code> 下载，或 <code>tftp -p</code> 上传。</p>
+            <h3>常见问题</h3>
+            <ul>
+              <li><b>打不开串口</b>：被 SecureCRT/串口助手占用；关闭其他程序后重试。</li>
+              <li><b>中文乱码</b>：在“选项 → 终端编码”切换 UTF-8 / GBK。</li>
+              <li><b>ZMODEM 超时</b>：确认两端波特率一致、对端已启用自动接收，或填写 rz -y。</li>
+              <li><b>CH340 收发乱码</b>：检查 TX/RX 是否交叉、GND 是否共地、波特率是否一致。</li>
+              <li><b>高波特率</b>：最高可输入 15000000，但 CH340 通常最高约 2 Mbps，
+              15 Mbps 需要串口芯片和驱动明确支持。</li>
+            </ul>
+            """
+        )
+        layout.addWidget(browser, 1)
+        close = QPushButton("关闭")
+        close.clicked.connect(self.accept)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(close)
+        layout.addLayout(row)

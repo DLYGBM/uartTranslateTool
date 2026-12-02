@@ -1,0 +1,1017 @@
+"""主窗口：串口会话、终端、Transfer 菜单和所有传输入口。"""
+
+from __future__ import annotations
+
+import os
+import time
+from pathlib import Path
+from typing import Optional
+
+import serial
+from PyQt6.QtCore import QByteArray, QSettings, QSize, Qt, QTimer
+from PyQt6.QtGui import QAction, QIcon, QIntValidator, QKeySequence
+from PyQt6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .. import __app_name__, __version__
+from ..core.common import TransferResult, human_size
+from ..core.protocols.ascii import AsciiSender, BinarySender, RawReceiver
+from ..core.protocols.kermit import KermitReceiver, KermitSender
+from ..core.protocols.xmodem import XmodemReceiver, XmodemSender
+from ..core.protocols.ymodem import YmodemReceiver, YmodemSender
+from ..core.protocols.zmodem import (
+    ZFILE,
+    ZRQINIT,
+    ZmodemReceiver,
+    ZmodemSender,
+    find_zmodem_request,
+)
+from ..core.serial_transport import (
+    MAX_BAUDRATE,
+    MIN_BAUDRATE,
+    STANDARD_BAUDRATES,
+    SerialConfig,
+    SerialTransport,
+    available_ports,
+    validate_baudrate,
+)
+from .dialogs import (
+    AsciiSendDialog,
+    HelpDialog,
+    OptionsDialog,
+    SerialSettingsDialog,
+    TftpDialog,
+    TransferDialog,
+    ZmodemUploadDialog,
+)
+from .terminal import TerminalView
+from .workers import TransferWorker
+
+BASE_DIR = Path(__file__).resolve().parents[2]
+ICON_PATH = BASE_DIR / "assets" / "icon.png"
+
+
+def _default_download_dir() -> str:
+    return str(Path.home() / "Downloads" / "SerialTransfer")
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle(f"{__app_name__}  {__version__}")
+        if ICON_PATH.exists():
+            self.setWindowIcon(QIcon(str(ICON_PATH)))
+        self.resize(1120, 740)
+        self.setMinimumSize(860, 560)
+
+        self.settings = self._create_settings()
+        self.options = self._load_options()
+        self.serial_config = self._load_serial_config()
+        self.upload_paths: list[str] = self._load_upload_list()
+        self.transport = SerialTransport()
+        self.worker: Optional[TransferWorker] = None
+        self.transfer_dialog: Optional[TransferDialog] = None
+        self.tftp_dialog: Optional[TftpDialog] = None
+        self._busy = False
+        self._sniff_tail = b""
+        self._session_count = 0
+        self._error_shown = False
+
+        self._build_ui()
+        self._build_actions()
+        self._build_menus()
+        self._restore_window()
+        self._apply_options()
+        self._update_actions()
+        self._update_status()
+
+        self.poll_timer = QTimer(self)
+        self.poll_timer.setInterval(30)
+        self.poll_timer.timeout.connect(self._poll_serial)
+        self.poll_timer.start()
+        self.stats_timer = QTimer(self)
+        self.stats_timer.setInterval(500)
+        self.stats_timer.timeout.connect(self._update_stats)
+        self.stats_timer.start()
+
+    # ------------------------------------------------------------------
+    # 配置
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _create_settings() -> QSettings:
+        override = os.environ.get("SERIALTRANSFER_CONFIG")
+        if override:
+            return QSettings(override, QSettings.Format.IniFormat)
+        return QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
+                         "SerialTransfer", "SerialTransfer")
+
+    def _load_options(self) -> dict:
+        defaults = {
+            "encoding": "utf-8",
+            "font_size": 10.5,
+            "local_echo": False,
+            "strip_ansi": True,
+            "auto_receive": True,
+            "download_dir": _default_download_dir(),
+            "overwrite": False,
+            "handshake_timeout": 20,
+            "frame_size": 4096,
+            "remote_command": "",
+        }
+        result = {}
+        for key, default in defaults.items():
+            if isinstance(default, bool):
+                result[key] = self.settings.value(f"options/{key}", default, type=bool)
+            elif isinstance(default, int):
+                result[key] = int(self.settings.value(f"options/{key}", default, type=int))
+            elif isinstance(default, float):
+                result[key] = float(self.settings.value(f"options/{key}", default, type=float))
+            else:
+                result[key] = str(self.settings.value(f"options/{key}", default))
+        if not result["download_dir"]:
+            result["download_dir"] = _default_download_dir()
+        return result
+
+    def _load_serial_config(self) -> SerialConfig:
+        return SerialConfig(
+            port=str(self.settings.value("serial/port", "")),
+            baudrate=int(self.settings.value("serial/baudrate", 115200, type=int)),
+            bytesize=int(self.settings.value("serial/bytesize", 8, type=int)),
+            parity=str(self.settings.value("serial/parity", "N")),
+            stopbits=float(self.settings.value("serial/stopbits", 1.0, type=float)),
+            flow=str(self.settings.value("serial/flow", "none")),
+            dtr=self.settings.value("serial/dtr", True, type=bool),
+            rts=self.settings.value("serial/rts", True, type=bool),
+        )
+
+    def _load_upload_list(self) -> list[str]:
+        value = self.settings.value("zmodem/upload_list", [])
+        if isinstance(value, str):
+            value = [value] if value else []
+        result = []
+        for item in value or []:
+            if item and os.path.isfile(item):
+                result.append(str(item))
+        return result
+
+    def _save_settings(self) -> None:
+        cfg = self.serial_config
+        self.settings.setValue("serial/port", cfg.port)
+        self.settings.setValue("serial/baudrate", cfg.baudrate)
+        self.settings.setValue("serial/bytesize", cfg.bytesize)
+        self.settings.setValue("serial/parity", cfg.parity)
+        self.settings.setValue("serial/stopbits", cfg.stopbits)
+        self.settings.setValue("serial/flow", cfg.flow)
+        self.settings.setValue("serial/dtr", cfg.dtr)
+        self.settings.setValue("serial/rts", cfg.rts)
+        for key, value in self.options.items():
+            self.settings.setValue(f"options/{key}", value)
+        self.settings.setValue("zmodem/upload_list", self.upload_paths)
+        self.settings.setValue("window/geometry", self.saveGeometry())
+        self.settings.sync()
+
+    def _restore_window(self) -> None:
+        geometry = self.settings.value("window/geometry", QByteArray())
+        if isinstance(geometry, QByteArray) and not geometry.isEmpty():
+            self.restoreGeometry(geometry)
+
+    # ------------------------------------------------------------------
+    # 界面
+    # ------------------------------------------------------------------
+    def _build_ui(self) -> None:
+        central = QWidget()
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        bar = QWidget()
+        bar.setObjectName("connectionBar")
+        bar_layout = QHBoxLayout(bar)
+        bar_layout.setContentsMargins(14, 8, 14, 8)
+        bar_layout.setSpacing(8)
+        title = QLabel(__app_name__)
+        title.setObjectName("appTitle")
+        bar_layout.addWidget(title)
+        bar_layout.addSpacing(16)
+
+        bar_layout.addWidget(QLabel("串口"))
+        self.port_combo = QComboBox()
+        self.port_combo.setMinimumWidth(230)
+        self.port_combo.setMaximumWidth(320)
+        self.port_combo.setToolTip("选择 CH340 等串口设备")
+        bar_layout.addWidget(self.port_combo)
+
+        bar_layout.addWidget(QLabel("波特率"))
+        self.baud_combo = QComboBox()
+        self.baud_combo.setEditable(True)
+        self.baud_combo.setMinimumWidth(118)
+        self.baud_combo.setValidator(QIntValidator(MIN_BAUDRATE, MAX_BAUDRATE, self))
+        self.baud_combo.setToolTip(
+            f"{MIN_BAUDRATE} ～ {MAX_BAUDRATE:,} bps，可直接输入；"
+            "实际能否达到取决于串口芯片和驱动"
+        )
+        for baud in STANDARD_BAUDRATES:
+            self.baud_combo.addItem(str(baud))
+        bar_layout.addWidget(self.baud_combo)
+
+        self.settings_button = QPushButton("设置…")
+        self.settings_button.clicked.connect(self._open_serial_settings)
+        bar_layout.addWidget(self.settings_button)
+
+        self.connect_button = QPushButton("连接")
+        self.connect_button.setObjectName("primary")
+        self.connect_button.setMinimumWidth(86)
+        self.connect_button.clicked.connect(self._toggle_connection)
+        bar_layout.addWidget(self.connect_button)
+
+        bar_layout.addStretch(1)
+        self.state_dot = QLabel("●")
+        self.state_dot.setStyleSheet("color: #9CA3AF; font-size: 14px;")
+        bar_layout.addWidget(self.state_dot)
+        self.state_label = QLabel("未连接")
+        self.state_label.setObjectName("muted")
+        bar_layout.addWidget(self.state_label)
+        root.addWidget(bar)
+
+        terminal_host = QWidget()
+        terminal_layout = QVBoxLayout(terminal_host)
+        terminal_layout.setContentsMargins(12, 10, 12, 10)
+        self.terminal = TerminalView()
+        self.terminal.send.connect(self._send_terminal)
+        self.terminal.local_echo = bool(self.options.get("local_echo", False))
+        self.terminal.encoding = str(self.options.get("encoding", "utf-8"))
+        self.terminal.strip_ansi_enabled = bool(self.options.get("strip_ansi", True))
+        self.terminal.set_font_size(float(self.options.get("font_size", 10.5)))
+        self.terminal.reset_decoder()
+        terminal_layout.addWidget(self.terminal)
+        root.addWidget(terminal_host, 1)
+        self.setCentralWidget(central)
+
+        self.status_port = QLabel("COM—")
+        self.status_port.setObjectName("statusStrong")
+        self.status_rx = QLabel("RX 0 B")
+        self.status_tx = QLabel("TX 0 B")
+        self.status_hint = QLabel("就绪")
+        self.status_hint.setObjectName("muted")
+        self.statusBar().addWidget(self.status_port)
+        self.statusBar().addWidget(self.status_hint, 1)
+        self.statusBar().addPermanentWidget(self.status_rx)
+        self.statusBar().addPermanentWidget(self.status_tx)
+        self.statusBar().setSizeGripEnabled(False)
+
+        self._fill_ports()
+        self._select_baud(self.serial_config.baudrate)
+        self._show_welcome()
+        self.baud_combo.currentTextChanged.connect(self._on_baud_changed)
+        self.port_combo.currentIndexChanged.connect(self._on_port_changed)
+
+    def _show_welcome(self) -> None:
+        self.terminal.append_text(
+            f"{__app_name__}  {__version__}\n"
+            "────────────────────────────────────────────\n"
+            "1. 选择串口与波特率，点击“连接”\n"
+            "2. 传输 → 启动 Zmodem 上传（对端会自动接收，无需命令行）\n"
+            "3. 支持 ZMODEM / XMODEM / YMODEM / Kermit / ASCII / 二进制 / TFTP\n"
+            "4. 对端是 Linux shell 时，在上传列表里填写 rz -y\n\n"
+        )
+
+    def _fill_ports(self) -> None:
+        current = self.port_combo.currentData() or self.serial_config.port
+        self.port_combo.blockSignals(True)
+        self.port_combo.clear()
+        ports = available_ports()
+        for device, desc in ports:
+            self.port_combo.addItem(f"{device} · {desc}", device)
+        if current and self.port_combo.findData(current) < 0:
+            self.port_combo.addItem(f"{current} · 未检测到（当前保存）", current)
+        if not ports and not current:
+            self.port_combo.addItem("未检测到串口", "")
+        index = self.port_combo.findData(current)
+        if index >= 0:
+            self.port_combo.setCurrentIndex(index)
+        self.port_combo.blockSignals(False)
+
+    def _select_baud(self, baud: int) -> None:
+        self.baud_combo.blockSignals(True)
+        text = str(baud)
+        index = self.baud_combo.findText(text)
+        if index >= 0:
+            self.baud_combo.setCurrentIndex(index)
+        else:
+            self.baud_combo.setCurrentText(text)
+        self.baud_combo.blockSignals(False)
+
+    def _on_baud_changed(self, _text: str) -> None:
+        self._sync_config_from_bar()
+
+    def _on_port_changed(self, _index: int) -> None:
+        self._sync_config_from_bar()
+
+    def _sync_config_from_bar(self) -> None:
+        if self.transport.is_open:
+            return
+        self.serial_config.port = self.port_combo.currentData() or ""
+        try:
+            self.serial_config.baudrate = int(self.baud_combo.currentText())
+        except ValueError:
+            pass
+
+    # ------------------------------------------------------------------
+    # 菜单和动作
+    # ------------------------------------------------------------------
+    def _make_action(self, text: str, slot, shortcut=None, enabled=False) -> QAction:
+        action = QAction(text, self)
+        action.triggered.connect(slot)
+        action.setEnabled(enabled)
+        if shortcut:
+            action.setShortcut(QKeySequence(shortcut))
+        return action
+
+    def _build_actions(self) -> None:
+        self.act_toggle = self._make_action("连接", self._toggle_connection, enabled=True)
+        self.act_serial_settings = self._make_action("串口设置…", self._open_serial_settings, enabled=True)
+        self.act_quit = self._make_action("退出", self.close)
+
+        self.act_send_ascii = self._make_action("发送 ASCII…", self._send_ascii)
+        self.act_recv_ascii = self._make_action("接收 ASCII…", self._recv_ascii)
+        self.act_send_binary = self._make_action("发送二进制…", self._send_binary)
+        self.act_send_kermit = self._make_action("发送 Kermit…", self._send_kermit)
+        self.act_recv_kermit = self._make_action("接收 Kermit…", self._recv_kermit)
+        self.act_send_xmodem = self._make_action("发送 Xmodem…", self._send_xmodem)
+        self.act_recv_xmodem = self._make_action("接收 Xmodem…", self._recv_xmodem)
+        self.act_send_ymodem = self._make_action("发送 Ymodem…", self._send_ymodem)
+        self.act_recv_ymodem = self._make_action("接收 Ymodem…", self._recv_ymodem)
+        self.act_recv_zmodem = self._make_action("接收 Zmodem（等待）…", self._recv_zmodem)
+        self.act_upload_list = self._make_action("Zmodem 上传列表…", self._open_upload_list,
+                                                 enabled=True)
+        self.act_start_upload = self._make_action("启动 Zmodem 上传", self._start_zmodem_upload)
+        self.act_tftp = self._make_action("启动 TFTP 服务器…", self._open_tftp, enabled=True)
+
+        self.act_script = self._make_action("发送脚本文件…", self._send_script)
+        self.act_stop = self._make_action("停止当前传输", self._stop_transfer)
+        self.act_send_kermit.setToolTip("Kermit 基础子集（实验性）；大文件建议使用 ZMODEM")
+        self.act_recv_kermit.setToolTip("Kermit 基础子集（实验性）；大文件建议使用 ZMODEM")
+        self.act_options = self._make_action("选项…", self._open_options, enabled=True)
+        self.act_clear = self._make_action("清屏", self._clear_terminal, enabled=True)
+        self.act_top = self._make_action("窗口始终置顶", self._toggle_top, enabled=True)
+        self.act_top.setCheckable(True)
+        self.act_help = self._make_action("使用说明", self._open_help, enabled=True)
+        self.act_about = self._make_action("关于", self._about, enabled=True)
+
+        self.transfer_actions = [
+            self.act_send_ascii, self.act_recv_ascii, self.act_send_binary,
+            self.act_send_kermit, self.act_recv_kermit,
+            self.act_send_xmodem, self.act_recv_xmodem,
+            self.act_send_ymodem, self.act_recv_ymodem,
+            self.act_recv_zmodem, self.act_start_upload,
+        ]
+
+    def _build_menus(self) -> None:
+        file_menu = self.menuBar().addMenu("文件(&F)")
+        file_menu.addAction(self.act_toggle)
+        file_menu.addAction(self.act_serial_settings)
+        file_menu.addSeparator()
+        file_menu.addAction(self.act_quit)
+
+        transfer_menu = self.menuBar().addMenu("传输(&T)")
+        transfer_menu.addAction(self.act_send_ascii)
+        transfer_menu.addAction(self.act_recv_ascii)
+        transfer_menu.addSeparator()
+        transfer_menu.addAction(self.act_send_binary)
+        transfer_menu.addSeparator()
+        transfer_menu.addAction(self.act_send_kermit)
+        transfer_menu.addAction(self.act_recv_kermit)
+        transfer_menu.addSeparator()
+        transfer_menu.addAction(self.act_send_xmodem)
+        transfer_menu.addAction(self.act_recv_xmodem)
+        transfer_menu.addSeparator()
+        transfer_menu.addAction(self.act_send_ymodem)
+        transfer_menu.addAction(self.act_recv_ymodem)
+        transfer_menu.addSeparator()
+        transfer_menu.addAction(self.act_recv_zmodem)
+        transfer_menu.addAction(self.act_upload_list)
+        transfer_menu.addAction(self.act_start_upload)
+        transfer_menu.addSeparator()
+        transfer_menu.addAction(self.act_tftp)
+
+        script_menu = self.menuBar().addMenu("脚本(&S)")
+        script_menu.addAction(self.act_script)
+        script_menu.addAction(self.act_stop)
+
+        tools_menu = self.menuBar().addMenu("工具(&O)")
+        tools_menu.addAction(self.act_serial_settings)
+        tools_menu.addAction(self.act_options)
+        tools_menu.addSeparator()
+        tools_menu.addAction(self.act_tftp)
+        tools_menu.addAction(self.act_upload_list)
+
+        window_menu = self.menuBar().addMenu("窗口(&W)")
+        window_menu.addAction(self.act_clear)
+        window_menu.addAction(self.act_top)
+
+        help_menu = self.menuBar().addMenu("帮助(&H)")
+        help_menu.addAction(self.act_help)
+        help_menu.addAction(self.act_about)
+
+    # ------------------------------------------------------------------
+    # 串口连接
+    # ------------------------------------------------------------------
+    def _toggle_connection(self) -> None:
+        if self.transport.is_open:
+            self._disconnect()
+        else:
+            self._connect()
+
+    def _connect(self) -> None:
+        if self.transport.is_open:
+            return
+        port = self.port_combo.currentData()
+        if not port:
+            QMessageBox.warning(self, "连接串口", "没有可用的串口。\n请检查 CH340 驱动和设备管理器。")
+            return
+        try:
+            baud = int(self.baud_combo.currentText())
+        except ValueError:
+            QMessageBox.warning(self, "连接串口", "波特率不是有效数字。")
+            return
+        try:
+            baud = validate_baudrate(baud)
+        except ValueError as exc:
+            QMessageBox.warning(self, "连接串口", str(exc))
+            return
+        self.serial_config.port = port
+        self.serial_config.baudrate = baud
+        cfg = self.serial_config
+        try:
+            self.transport.open(cfg)
+        except Exception as exc:  # noqa: BLE001
+            text = str(exc)
+            hint = ""
+            if "拒绝访问" in text or "Access is denied" in text or "PermissionError" in text:
+                hint = "\n\n串口可能被 SecureCRT、串口助手或其他程序占用。"
+            if cfg.baudrate > 2_000_000:
+                hint += (
+                    "\n\n高波特率提示：CH340 通常最高约 2 Mbps；"
+                    "15 Mbps 需要串口芯片和驱动支持。"
+                )
+            QMessageBox.critical(self, "连接失败", f"无法打开 {port}：{text}{hint}")
+            return
+        self._sniff_tail = b""
+        self._error_shown = False
+        self._apply_options()
+        self.terminal.reset_decoder()
+        self.terminal.append_message(f"已连接 {cfg.port}  {cfg.baudrate} {cfg.bytesize}{cfg.parity}{int(cfg.stopbits)}")
+        self._update_actions()
+        self._update_status()
+        self.terminal.setFocus()
+
+    def _disconnect(self) -> None:
+        if not self.transport.is_open and self.worker is None:
+            return
+        if self.worker is not None and self.worker.isRunning():
+            answer = QMessageBox.question(
+                self, "断开串口",
+                "当前正在传输，确定要断开吗？传输将中断。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            worker = self.worker
+            worker.cancel()
+            worker.wait(2000)
+        self.transport.close()
+        self.terminal.input_enabled = True
+        self.terminal.append_message("串口已断开", "#F59E0B")
+        self._sniff_tail = b""
+        self._update_actions()
+        self._update_status()
+
+    def _send_terminal(self, data: bytes) -> None:
+        if not self.transport.is_open:
+            return
+        if self.transport.session_active:
+            return
+        try:
+            self.transport.write(data)
+        except OSError as exc:
+            if not self._error_shown:
+                self._error_shown = True
+                QMessageBox.critical(self, "串口错误", str(exc))
+            self._disconnect()
+
+    # ------------------------------------------------------------------
+    # 串口轮询：终端显示 + 自动接收 ZMODEM
+    # ------------------------------------------------------------------
+    def _poll_serial(self) -> None:
+        if not self.transport.is_open:
+            return
+        error = self.transport.error
+        if error and not self._error_shown:
+            self._error_shown = True
+            self.terminal.append_message(f"串口异常：{error}", "#EF4444")
+            self._disconnect()
+            return
+        if self.transport.session_active or self._busy:
+            return
+        data = self.transport.take_rx()
+        if not data:
+            return
+        if self.options.get("auto_receive", True):
+            combined = self._sniff_tail + data
+            found = find_zmodem_request(combined)
+            if found is not None:
+                start_abs, htype = found
+                display_end = max(0, start_abs - len(self._sniff_tail))
+                if display_end:
+                    self.terminal.append_bytes(data[:display_end])
+                prebuffer = combined[start_abs:]
+                self._sniff_tail = b""
+                self.terminal.append_message("检测到 ZMODEM 请求，自动接收…", "#3B82F6")
+                self._start_zmodem_receive(auto=True, prebuffer=prebuffer)
+                return
+            self._sniff_tail = combined[-128:]
+            self.terminal.append_bytes(data)
+            return
+        self._sniff_tail = b""
+        self.terminal.append_bytes(data)
+
+    # ------------------------------------------------------------------
+    # 会话管理
+    # ------------------------------------------------------------------
+    def _start_session(
+        self, session, title: str, prebuffer: bytes = b"", destination: str = ""
+    ) -> None:
+        if self._busy:
+            QMessageBox.information(self, "传输", "已有传输正在进行，请先等待完成或取消。")
+            return
+        if not self.transport.is_open:
+            QMessageBox.warning(self, "传输", "请先连接串口。")
+            return
+        try:
+            self.transport.begin_session(prebuffer)
+            worker = TransferWorker(session)
+        except Exception as exc:  # noqa: BLE001
+            self.transport.end_session()
+            QMessageBox.critical(self, "传输", f"无法开始传输：{exc}")
+            return
+        self.worker = worker
+        self._busy = True
+        dialog = TransferDialog(title, self, destination=destination)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.destroyed.connect(lambda _=None, d=dialog: self._on_transfer_dialog_destroyed(d))
+        self.transfer_dialog = dialog
+        dialog.bind(worker)
+        worker.finished.connect(self._on_worker_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.succeeded.connect(self._on_session_success)
+        worker.failed.connect(self._on_session_failed)
+        worker.cancelled.connect(self._on_session_cancelled)
+        self._update_actions()
+        self.status_hint.setText(title + "…")
+        dialog.start()
+        worker.start()
+        self._session_count += 1
+
+    def _on_worker_finished(self) -> None:
+        try:
+            self.transport.end_session()
+        except Exception:
+            pass
+        if self.transport.is_open:
+            leftover = self.transport.take_rx()
+            if leftover:
+                self.terminal.append_bytes(leftover)
+        self._busy = False
+        self.worker = None
+        self._sniff_tail = b""
+        self._update_actions()
+        self._update_stats()
+        self.status_hint.setText("就绪")
+
+    def _on_session_success(self, result: TransferResult) -> None:
+        self.terminal.append_message(result.message or "传输完成", "#22C55E")
+
+    def _on_session_failed(self, message: str) -> None:
+        short = message.splitlines()[0] if message else "未知错误"
+        self.terminal.append_message(f"传输失败：{short[:240]}", "#EF4444")
+
+    def _on_session_cancelled(self) -> None:
+        self.terminal.append_message("传输已取消", "#F59E0B")
+
+    def _on_transfer_dialog_destroyed(self, dialog=None) -> None:
+        if self.transfer_dialog is dialog:
+            self.transfer_dialog = None
+
+    def _stop_transfer(self) -> None:
+        if self._busy and self.worker is not None:
+            self.worker.cancel()
+            if self.transfer_dialog is not None:
+                self.transfer_dialog._cancel_or_close()
+
+    def _start_zmodem_receive(
+        self, auto: bool = False, prebuffer: bytes = b"", directory: Optional[str] = None
+    ) -> None:
+        if self._busy:
+            return
+        directory = directory or self.options["download_dir"]
+        try:
+            os.makedirs(directory, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.critical(self, "ZMODEM 接收", f"无法创建接收目录：{exc}")
+            return
+        session = ZmodemReceiver(
+            self.transport,
+            directory,
+            overwrite=bool(self.options.get("overwrite", False)),
+            start_timeout=120.0,
+            escape_controls=(self.serial_config.flow == "xonxoff"),
+        )
+        title = "ZMODEM 接收（自动）" if auto else "ZMODEM 接收"
+        self._start_session(session, title, prebuffer=prebuffer, destination=directory)
+
+    def _start_zmodem_send(self, paths: list[str], remote_command: str) -> None:
+        paths = [p for p in paths if os.path.isfile(p)]
+        if not paths:
+            QMessageBox.warning(self, "ZMODEM 上传", "没有有效的待上传文件。")
+            return
+        try:
+            frame_size = int(self.options.get("frame_size", 4096))
+            # 旧版本的默认值是 1024；高波特率下 1KB 一确认会被 USB 延迟拖慢。
+            # 仅迁移“旧默认值”，用户显式选择的 256/512/2048 保持不动。
+            if frame_size == 1024 and self.serial_config.baudrate >= 460800:
+                frame_size = 4096
+                self.options["frame_size"] = 4096
+                self.settings.setValue("options/frame_size", 4096)
+            session = ZmodemSender(
+                self.transport,
+                paths,
+                remote_command=remote_command,
+                handshake_timeout=float(self.options.get("handshake_timeout", 20)),
+                frame_size=frame_size,
+            )
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "ZMODEM 上传", f"无法开始上传：{exc}")
+            return
+        self._start_session(session, "ZMODEM 上传")
+
+    # ------------------------------------------------------------------
+    # 各传输菜单
+    # ------------------------------------------------------------------
+    def _require_connection(self) -> bool:
+        if not self.transport.is_open:
+            QMessageBox.warning(self, "传输", "请先连接串口。")
+            return False
+        if self._busy:
+            QMessageBox.information(self, "传输", "已有传输正在进行。")
+            return False
+        return True
+
+    def _choose_receive_dir(self, title: str) -> Optional[str]:
+        """接收前选择保存目录，并记住为下次的默认目录。"""
+        start = self.options.get("download_dir") or _default_download_dir()
+        directory = QFileDialog.getExistingDirectory(
+            self, title, start, QFileDialog.Option.ShowDirsOnly
+        )
+        if not directory:
+            return None
+        directory = os.path.normpath(directory)
+        self.options["download_dir"] = directory
+        self.settings.setValue("options/download_dir", directory)
+        return directory
+
+    def _send_ascii(self) -> None:
+        if not self._require_connection():
+            return
+        dialog = AsciiSendDialog(self)
+        if dialog.exec() != AsciiSendDialog.DialogCode.Accepted:
+            return
+        path, newline, line_delay, char_delay = dialog.values()
+        try:
+            session = AsciiSender(self.transport, path, newline=newline,
+                                  line_delay=line_delay, char_delay=char_delay)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "发送 ASCII", str(exc))
+            return
+        self._start_session(session, "ASCII 发送")
+
+    def _recv_ascii(self) -> None:
+        if not self._require_connection():
+            return
+        default = os.path.join(self.options["download_dir"], "ascii_receive.txt")
+        os.makedirs(self.options["download_dir"], exist_ok=True)
+        path, _ = QFileDialog.getSaveFileName(self, "接收 ASCII 到文件", default,
+                                              "文本文件 (*.txt);;所有文件 (*.*)")
+        if not path:
+            return
+        directory, name = os.path.split(path)
+        session = RawReceiver(self.transport, directory, name, overwrite=True)
+        self._start_session(session, "ASCII 接收", destination=path)
+
+    def _send_binary(self) -> None:
+        if not self._require_connection():
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "选择要发送的文件", "",
+                                              "所有文件 (*.*)")
+        if not path:
+            return
+        try:
+            session = BinarySender(self.transport, path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "发送二进制", str(exc))
+            return
+        self._start_session(session, "二进制发送")
+
+    def _send_kermit(self) -> None:
+        if not self._require_connection():
+            return
+        paths, _ = QFileDialog.getOpenFileNames(self, "选择 Kermit 发送文件", "",
+                                                "所有文件 (*.*)")
+        if not paths:
+            return
+        try:
+            session = KermitSender(self.transport, paths)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "Kermit 发送", str(exc))
+            return
+        self._start_session(session, "Kermit 发送")
+
+    def _recv_kermit(self) -> None:
+        if not self._require_connection():
+            return
+        directory = self._choose_receive_dir("选择 Kermit 接收目录")
+        if not directory:
+            return
+        try:
+            os.makedirs(directory, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.critical(self, "Kermit 接收", f"无法创建接收目录：{exc}")
+            return
+        session = KermitReceiver(self.transport, directory,
+                                 overwrite=bool(self.options.get("overwrite", False)),
+                                 start_timeout=300.0)
+        self._start_session(session, "Kermit 接收", destination=directory)
+
+    def _send_xmodem(self) -> None:
+        if not self._require_connection():
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "选择 Xmodem 发送文件", "",
+                                              "所有文件 (*.*)")
+        if not path:
+            return
+        try:
+            session = XmodemSender(self.transport, path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "Xmodem 发送", str(exc))
+            return
+        self._start_session(session, "XMODEM 发送")
+
+    def _recv_xmodem(self) -> None:
+        if not self._require_connection():
+            return
+        directory = self.options["download_dir"]
+        os.makedirs(directory, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Xmodem 接收文件另存为",
+            os.path.join(directory, f"xmodem_{stamp}.bin"), "所有文件 (*.*)"
+        )
+        if not path:
+            return
+        folder, name = os.path.split(path)
+        session = XmodemReceiver(self.transport, folder, name, overwrite=True)
+        self._start_session(session, "XMODEM 接收", destination=path)
+
+    def _send_ymodem(self) -> None:
+        if not self._require_connection():
+            return
+        paths, _ = QFileDialog.getOpenFileNames(self, "选择 Ymodem 发送文件", "",
+                                                "所有文件 (*.*)")
+        if not paths:
+            return
+        try:
+            session = YmodemSender(self.transport, paths)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "Ymodem 发送", str(exc))
+            return
+        self._start_session(session, "YMODEM 发送")
+
+    def _recv_ymodem(self) -> None:
+        if not self._require_connection():
+            return
+        directory = self._choose_receive_dir("选择 Ymodem 接收目录")
+        if not directory:
+            return
+        try:
+            os.makedirs(directory, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.critical(self, "Ymodem 接收", f"无法创建接收目录：{exc}")
+            return
+        session = YmodemReceiver(self.transport, directory,
+                                 overwrite=bool(self.options.get("overwrite", False)))
+        self._start_session(session, "YMODEM 接收", destination=directory)
+
+    def _recv_zmodem(self) -> None:
+        if not self._require_connection():
+            return
+        directory = self._choose_receive_dir("选择 ZMODEM 接收目录")
+        if not directory:
+            return
+        self._start_zmodem_receive(auto=False, directory=directory)
+
+    def _start_zmodem_upload(self) -> None:
+        if not self._require_connection():
+            return
+        if not self.upload_paths:
+            self._open_upload_list()
+            return
+        self._start_zmodem_send(self.upload_paths, self.options.get("remote_command", ""))
+
+    def _open_upload_list(self) -> None:
+        dialog = ZmodemUploadDialog(self.upload_paths, self.options.get("remote_command", ""), self)
+        if dialog.exec() != ZmodemUploadDialog.DialogCode.Accepted:
+            return
+        self.upload_paths = list(dialog.paths)
+        self.options["remote_command"] = dialog.remote_command
+        self._save_settings()
+        if not self._require_connection():
+            return
+        self._start_zmodem_send(self.upload_paths, dialog.remote_command)
+
+    def _send_script(self) -> None:
+        if not self._require_connection():
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "选择脚本/命令文本", "",
+                                              "文本文件 (*.txt *.log *.ini *.cfg *.sh);;所有文件 (*.*)")
+        if not path:
+            return
+        try:
+            session = AsciiSender(self.transport, path, newline="crlf",
+                                  line_delay=0.15, char_delay=0.0)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "发送脚本", str(exc))
+            return
+        self._start_session(session, "发送脚本")
+
+    # ------------------------------------------------------------------
+    # 工具
+    # ------------------------------------------------------------------
+    def _open_serial_settings(self) -> None:
+        dialog = SerialSettingsDialog(self.serial_config, self)
+        if dialog.exec() != SerialSettingsDialog.DialogCode.Accepted:
+            return
+        was_open = self.transport.is_open
+        if was_open:
+            self._disconnect()
+        self.serial_config = dialog.get_config()
+        self._fill_ports()
+        self._select_baud(self.serial_config.baudrate)
+        index = self.port_combo.findData(self.serial_config.port)
+        if index >= 0:
+            self.port_combo.setCurrentIndex(index)
+        self._save_settings()
+        if was_open:
+            self._connect()
+
+    def _open_options(self) -> None:
+        dialog = OptionsDialog(self.options, self)
+        if dialog.exec() != OptionsDialog.DialogCode.Accepted:
+            return
+        self.options = dialog.values()
+        self._apply_options()
+        self._save_settings()
+
+    def _apply_options(self) -> None:
+        if not hasattr(self, "terminal"):
+            return
+        self.terminal.encoding = str(self.options.get("encoding", "utf-8"))
+        self.terminal.strip_ansi_enabled = bool(self.options.get("strip_ansi", True))
+        self.terminal.local_echo = bool(self.options.get("local_echo", False))
+        self.terminal.set_font_size(float(self.options.get("font_size", 10.5)))
+        self.terminal.reset_decoder()
+        try:
+            os.makedirs(self.options.get("download_dir", _default_download_dir()), exist_ok=True)
+        except OSError:
+            pass
+
+    def _open_tftp(self) -> None:
+        if self.tftp_dialog is not None:
+            self.tftp_dialog.show()
+            self.tftp_dialog.raise_()
+            self.tftp_dialog.activateWindow()
+            return
+        self.tftp_dialog = TftpDialog(
+            self.options.get("download_dir", _default_download_dir()),
+            69,
+            True,
+            self,
+        )
+        self.tftp_dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.tftp_dialog.destroyed.connect(self._on_tftp_destroyed)
+        self.tftp_dialog.show()
+
+    def _on_tftp_destroyed(self, _obj=None) -> None:
+        self.tftp_dialog = None
+
+    def _toggle_top(self, checked: bool) -> None:
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, checked)
+        self.show()
+
+    def _clear_terminal(self) -> None:
+        self._sniff_tail = b""
+        self.terminal.clear_screen()
+
+    def _open_help(self) -> None:
+        HelpDialog(self).exec()
+
+    def _about(self) -> None:
+        from PyQt6.QtCore import QT_VERSION_STR, PYQT_VERSION_STR
+        QMessageBox.about(
+            self, "关于",
+            f"<h3>{__app_name__} {__version__}</h3>"
+            "<p>基于 PyQt6 的串口终端与文件传输工具。</p>"
+            "<p>支持 ZMODEM（自动接收/自动上传）、XMODEM、YMODEM、Kermit、"
+            "ASCII、二进制和 TFTP。</p>"
+            f"<p>Qt {QT_VERSION_STR} · PyQt {PYQT_VERSION_STR} · pyserial {serial.VERSION}</p>"
+        )
+
+    # ------------------------------------------------------------------
+    # 状态
+    # ------------------------------------------------------------------
+    def _update_actions(self) -> None:
+        connected = self.transport.is_open
+        busy = self._busy
+        for action in self.transfer_actions:
+            action.setEnabled(connected and not busy)
+        self.act_start_upload.setEnabled(connected and not busy)
+        self.act_recv_zmodem.setEnabled(connected and not busy)
+        self.act_upload_list.setEnabled(not busy)
+        self.act_toggle.setEnabled(not busy)
+        self.act_toggle.setText("断开" if connected else "连接")
+        self.connect_button.setText("断开" if connected else "连接")
+        self.connect_button.setObjectName("danger" if connected else "primary")
+        self.connect_button.style().unpolish(self.connect_button)
+        self.connect_button.style().polish(self.connect_button)
+        self.port_combo.setEnabled(not connected and not busy)
+        self.baud_combo.setEnabled(not connected and not busy)
+        self.settings_button.setEnabled(not busy)
+        self.act_serial_settings.setEnabled(not busy)
+        self.act_options.setEnabled(not busy)
+        self.act_stop.setEnabled(busy)
+        self.terminal.input_enabled = not busy
+        if connected:
+            cfg = self.transport.config or self.serial_config
+            self.status_port.setText(
+                f"{cfg.port} · {cfg.baudrate} {cfg.bytesize}{cfg.parity}{int(cfg.stopbits)}"
+            )
+        else:
+            self.status_port.setText("COM—")
+
+    def _update_status(self) -> None:
+        if self.transport.is_open:
+            self.state_dot.setStyleSheet("color: #16A34A; font-size: 14px;")
+            cfg = self.transport.config or self.serial_config
+            self.state_label.setText(f"已连接 {cfg.port}")
+        else:
+            self.state_dot.setStyleSheet("color: #9CA3AF; font-size: 14px;")
+            self.state_label.setText("未连接")
+        self._update_actions()
+
+    def _update_stats(self) -> None:
+        self.status_rx.setText(f"RX {human_size(self.transport.rx_bytes)}")
+        self.status_tx.setText(f"TX {human_size(self.transport.tx_bytes)}")
+        if self.transport.error and self.transport.is_open and not self._error_shown:
+            self._error_shown = True
+            self.terminal.append_message(f"串口异常：{self.transport.error}", "#EF4444")
+            self._disconnect()
+
+    # ------------------------------------------------------------------
+    # 关闭
+    # ------------------------------------------------------------------
+    def closeEvent(self, event) -> None:
+        self._save_settings()
+        worker = self.worker
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+            worker.wait(5000)
+            if worker.isRunning():
+                worker.terminate()
+                worker.wait(1000)
+        self.worker = None
+        self.transport.close()
+        if self.tftp_dialog is not None:
+            try:
+                self.tftp_dialog.close()
+            except Exception:
+                pass
+        event.accept()

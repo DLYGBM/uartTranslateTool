@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+.tmp/
+wheels/
+dist/
+.serial_check/
+*.part
+build/
+*.spec
+
+# 便携 PyQt6/Qt（210 MB，按 README 安装即可，不进入 Git）
+libs/
+
+# 本地环境、IDE、测试产物
+.venv/
+venv/
+.idea/
+.vscode/
+.pytest_cache/
+.coverage
+htmlcov/
+*.log
+recv/
