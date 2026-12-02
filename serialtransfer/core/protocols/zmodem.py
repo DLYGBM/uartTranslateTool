@@ -662,6 +662,7 @@ class ZmodemReceiver(TransferSession):
     """ZMODEM 接收。显式接收或由终端自动检测触发。"""
 
     name = "ZMODEM 接收"
+    destination_mutable = True
 
     def __init__(
         self,

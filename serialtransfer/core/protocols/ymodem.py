@@ -180,6 +180,7 @@ class YmodemSender(TransferSession):
 
 class YmodemReceiver(TransferSession):
     name = "YMODEM 接收"
+    destination_mutable = True
 
     def __init__(
         self,

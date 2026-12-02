@@ -6,8 +6,8 @@ import os
 import time
 from typing import Optional
 
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QIntValidator
+from PyQt6.QtCore import Qt, QUrl, pyqtSignal
+from PyQt6.QtGui import QColor, QDesktopServices, QFont, QIntValidator
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -214,7 +214,26 @@ class TransferDialog(QDialog):
         self.path_label.setVisible(bool(destination))
         if destination:
             self.path_label.setText(f"保存位置：{destination}")
-        layout.addWidget(self.path_label)
+
+        path_row = QHBoxLayout()
+        path_row.setContentsMargins(0, 0, 0, 0)
+        path_row.addWidget(self.path_label, 1)
+        self.open_dir_button = QPushButton("打开文件夹")
+        self.open_dir_button.setToolTip("在资源管理器中打开保存位置")
+        self.open_dir_button.setEnabled(False)
+        self.open_dir_button.clicked.connect(self._open_destination)
+        self.change_dir_button = QPushButton("更改…")
+        self.change_dir_button.setToolTip(
+            "换一个接收目录；已经接收中的文件不受影响，之后到达的文件保存到新目录"
+        )
+        self.change_dir_button.setVisible(False)
+        self.change_dir_button.clicked.connect(self._change_destination)
+        path_row.addWidget(self.open_dir_button)
+        path_row.addWidget(self.change_dir_button)
+        path_row.setEnabled(bool(destination))
+        self.open_dir_button.setVisible(bool(destination))
+        self.path_row = path_row
+        layout.addLayout(path_row)
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 1000)
@@ -246,6 +265,11 @@ class TransferDialog(QDialog):
         worker.succeeded.connect(self._on_success)
         worker.failed.connect(self._on_failed)
         worker.cancelled.connect(self._on_cancelled)
+        session = getattr(worker, "session", None)
+        mutable = bool(getattr(session, "destination_mutable", False))
+        self.change_dir_button.setVisible(mutable and bool(self.destination))
+        self.change_dir_button.setEnabled(mutable and bool(self.destination))
+        self.open_dir_button.setEnabled(bool(self.destination))
 
     def start(self) -> None:
         self.show()
@@ -282,11 +306,16 @@ class TransferDialog(QDialog):
         self.file_label.setText("传输完成")
         if result.files and self.destination:
             shown = result.files[0] if len(result.files) == 1 else os.path.dirname(result.files[0])
+            self.destination = shown if len(result.files) == 1 else os.path.dirname(result.files[0])
             self.path_label.setText(f"已保存：{shown}")
             self.path_label.setToolTip("\n".join(result.files))
             self.path_label.setVisible(True)
+            self.path_row.setEnabled(True)
+            self.open_dir_button.setVisible(True)
+            self.open_dir_button.setEnabled(True)
         self.speed_label.setText(f"共 {human_size(result.bytes_transferred)}")
         self.eta_label.setText("")
+        self.change_dir_button.setEnabled(False)
         self._set_close_button()
 
     def _on_failed(self, message: str) -> None:
@@ -310,6 +339,34 @@ class TransferDialog(QDialog):
         self.button.setEnabled(True)
         self.button.style().unpolish(self.button)
         self.button.style().polish(self.button)
+
+    def _open_destination(self) -> None:
+        target = self.destination
+        if target and os.path.isfile(target):
+            target = os.path.dirname(target)
+        if target and os.path.isdir(target):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(target))
+
+    def _change_destination(self) -> None:
+        session = getattr(self.worker, "session", None)
+        if session is None or not getattr(session, "destination_mutable", False):
+            return
+        start = self.destination or getattr(session, "directory", "") or ""
+        if start and os.path.isfile(start):
+            start = os.path.dirname(start)
+        directory = QFileDialog.getExistingDirectory(self, "选择接收目录", start)
+        if not directory:
+            return
+        try:
+            applied = session.set_destination(directory)
+        except OSError as exc:
+            QMessageBox.warning(self, "更改保存位置", f"无法使用该目录：{exc}")
+            return
+        self.destination = applied
+        self.path_label.setText(f"保存位置：{applied}（之后到达的文件保存到这里）")
+        self.path_label.setVisible(True)
+        self.path_row.setEnabled(True)
+        self.open_dir_button.setEnabled(True)
 
     def _finish(self) -> None:
         self.running = False
@@ -658,6 +715,137 @@ class TftpDialog(QDialog):
         event.accept()
 
 
+#: 拖放传输可选的协议：(键, 显示名, 说明)
+PROTOCOL_CHOICES: tuple[tuple[str, str, str], ...] = (
+    ("zmodem", "ZMODEM 上传（推荐）",
+     "速度快、支持多文件；对端是本软件时自动接收，对端是 Linux shell 时自动发送远端命令。"),
+    ("ymodem", "YMODEM 上传",
+     "支持多文件并携带文件名；需要对方先点“接收 Ymodem”。"),
+    ("xmodem", "XMODEM 上传",
+     "单文件、兼容性最好；需要对方先点“接收 Xmodem”。"),
+    ("kermit", "Kermit 上传",
+     "实验性协议、速度较慢；需要对方先点“接收 Kermit”。"),
+    ("binary", "二进制直发",
+     "不做协议封装，直接写串口；适合对方自己保存原始字节流。"),
+    ("ascii", "文本发送",
+     "按文本编码发送、不转换换行；适合日志、脚本、配置。"),
+)
+
+#: 只支持单个文件的协议
+SINGLE_FILE_PROTOCOLS = ("xmodem", "ascii", "binary")
+
+
+class ProtocolChooseDialog(QDialog):
+    """把文件拖进窗口后，选择用哪种协议发送。"""
+
+    def __init__(self, paths: list[str], protocol: str = "zmodem",
+                 remote_command: str = "", parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("拖放传输：选择协议")
+        self.setMinimumSize(600, 470)
+        self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
+        self.paths = [p for p in paths if os.path.isfile(p)]
+        self.protocol = protocol
+        self.remote_command = remote_command
+
+        total = sum(os.path.getsize(p) for p in self.paths)
+        multi = len(self.paths) > 1
+
+        layout = QVBoxLayout(self)
+        title = QLabel(f"准备发送 {len(self.paths)} 个文件，合计 {human_size(total)}")
+        title.setObjectName("statusStrong")
+        layout.addWidget(title)
+
+        self.file_list = QListWidget()
+        self.file_list.setSelectionMode(QListWidget.SelectionMode.NoSelection)
+        for path in self.paths:
+            item = QListWidgetItem(
+                f"{os.path.basename(path)}    ({human_size(os.path.getsize(path))})"
+            )
+            item.setToolTip(path)
+            self.file_list.addItem(item)
+        self.file_list.setMaximumHeight(170)
+        layout.addWidget(self.file_list)
+
+        form = QFormLayout()
+        self.protocol_combo = QComboBox()
+        for key, label, desc in PROTOCOL_CHOICES:
+            self.protocol_combo.addItem(label, key)
+            self.protocol_combo.setItemData(
+                self.protocol_combo.count() - 1, desc, Qt.ItemDataRole.ToolTipRole
+            )
+        index = self.protocol_combo.findData(protocol)
+        if index < 0:
+            index = 0
+        self.protocol_combo.setCurrentIndex(index)
+        form.addRow("传输协议", self.protocol_combo)
+
+        self.command_label = QLabel("远端命令")
+        self.command_edit = QLineEdit(remote_command)
+        self.command_edit.setPlaceholderText("可选，例如：rz -y（对端是本软件时留空）")
+        form.addRow(self.command_label, self.command_edit)
+        layout.addLayout(form)
+
+        self.description = QLabel("")
+        self.description.setWordWrap(True)
+        self.description.setObjectName("hint")
+        layout.addWidget(self.description)
+
+        self.note = QLabel(
+            "选好协议点“开始传输”，点“取消”不会发送任何数据。"
+            "接收端需要先进入对应协议的等待状态（ZMODEM 会自动等待）。"
+        )
+        self.note.setWordWrap(True)
+        self.note.setObjectName("hint")
+        layout.addWidget(self.note)
+
+        bottom = QHBoxLayout()
+        bottom.addStretch(1)
+        cancel = QPushButton("取消")
+        cancel.clicked.connect(self.reject)
+        self.start_button = QPushButton("开始传输")
+        self.start_button.setObjectName("primary")
+        self.start_button.clicked.connect(self._start)
+        bottom.addWidget(cancel)
+        bottom.addWidget(self.start_button)
+        layout.addLayout(bottom)
+
+        if multi:
+            for key in ("xmodem", "ascii", "binary"):
+                row = self.protocol_combo.findData(key)
+                item = self.protocol_combo.model().item(row) if row >= 0 else None
+                if item is not None:
+                    item.setEnabled(False)
+            if self.protocol_combo.currentData() in SINGLE_FILE_PROTOCOLS:
+                self.protocol_combo.setCurrentIndex(0)
+
+        self.protocol_combo.currentIndexChanged.connect(self._on_protocol_changed)
+        self._on_protocol_changed()
+
+    def _on_protocol_changed(self, _index: int = 0) -> None:
+        key = self.protocol_combo.currentData()
+        index = self.protocol_combo.currentIndex()
+        desc = ""
+        if 0 <= index < len(PROTOCOL_CHOICES):
+            desc = PROTOCOL_CHOICES[index][2]
+        self.description.setText(desc)
+        is_zmodem = key == "zmodem"
+        self.command_label.setEnabled(is_zmodem)
+        self.command_edit.setEnabled(is_zmodem)
+        if not is_zmodem:
+            self.command_edit.setToolTip("只有 ZMODEM 会用到远端命令")
+        else:
+            self.command_edit.setToolTip("")
+
+    def _start(self) -> None:
+        if not self.paths:
+            QMessageBox.warning(self, "拖放传输", "没有可发送的文件。")
+            return
+        self.protocol = self.protocol_combo.currentData()
+        self.remote_command = self.command_edit.text().strip()
+        self.accept()
+
+
 class OptionsDialog(QDialog):
     def __init__(self, options: dict, parent=None) -> None:
         super().__init__(parent)
@@ -696,24 +884,36 @@ class OptionsDialog(QDialog):
         tform.addRow("", self.strip_ansi)
         tabs.addTab(terminal_tab, "终端")
 
-        # ZMODEM
-        ztab = QWidget()
-        zform = QFormLayout(ztab)
-        self.auto_receive = QCheckBox("自动接收 ZMODEM（对端发起时自动开始，无需敲 rz）")
-        self.auto_receive.setChecked(bool(options.get("auto_receive", True)))
-        zform.addRow("", self.auto_receive)
-
+        # 接收（对所有接收协议生效）
+        rtab = QWidget()
+        rform = QFormLayout(rtab)
         row = QHBoxLayout()
         self.download_dir = QLineEdit(options.get("download_dir", ""))
         browse = QPushButton("浏览…")
         browse.clicked.connect(self._browse_download)
         row.addWidget(self.download_dir, 1)
         row.addWidget(browse)
-        zform.addRow("默认接收目录", row)
+        rform.addRow("默认接收目录", row)
 
         self.overwrite = QCheckBox("同名文件直接覆盖（默认自动改名）")
         self.overwrite.setChecked(bool(options.get("overwrite", False)))
-        zform.addRow("", self.overwrite)
+        rform.addRow("", self.overwrite)
+
+        rhint = QLabel(
+            "ZMODEM / YMODEM / XMODEM / Kermit / ASCII / TFTP 接收都默认保存到这个目录；"
+            "接收时还可以在进度窗口点“更改…”临时换目录。"
+        )
+        rhint.setWordWrap(True)
+        rhint.setObjectName("hint")
+        rform.addRow("", rhint)
+        tabs.addTab(rtab, "接收")
+
+        # ZMODEM
+        ztab = QWidget()
+        zform = QFormLayout(ztab)
+        self.auto_receive = QCheckBox("自动接收 ZMODEM（对端发起时自动开始，无需敲 rz）")
+        self.auto_receive.setChecked(bool(options.get("auto_receive", True)))
+        zform.addRow("", self.auto_receive)
 
         self.handshake_timeout = QSpinBox()
         self.handshake_timeout.setRange(5, 180)
@@ -737,7 +937,7 @@ class OptionsDialog(QDialog):
         hint = QLabel(
             "自动接收原理：接收端在终端空闲时检测 ZMODEM 的 ZRQINIT 帧，"
             "检测到后自动回 ZRINIT 并进入接收状态。发送端点击“启动 Zmodem 上传”即可，"
-            "双方都不需要输入命令行。"
+            "双方都不需要输入命令行。把文件直接拖到窗口里，可以先选协议再发送。"
         )
         hint.setWordWrap(True)
         hint.setObjectName("hint")
@@ -802,8 +1002,13 @@ class HelpDialog(QDialog):
             <h3>XMODEM / YMODEM</h3>
             <p>接收端先点“接收 Xmodem/Ymodem”，发送端再点“发送 Xmodem/Ymodem”。
             XMODEM 不携带文件名；YMODEM 支持多文件与文件名。</p>
-            <p>手动接收 Kermit / YMODEM / ZMODEM 时会先弹出目录选择框；
-            自动接收 ZMODEM 则直接保存到“选项”里的默认接收目录。</p>
+            <h3>拖放传输</h3>
+            <p>把文件拖到窗口里，会弹出“选择协议”窗口：选 ZMODEM / YMODEM / XMODEM /
+            Kermit / 二进制 / 文本，再点“开始传输”；点“取消”不会发送任何数据。</p>
+            <h3>接收目录</h3>
+            <p>所有接收协议都保存到“工具 → 选项 → 接收 → 默认接收目录”，
+            不必每次选目录。接收中的进度窗口还有“更改…”按钮，可以临时换目录，
+            之后到达的文件就写到新目录。</p>
             <h3>TFTP</h3>
             <p>“工具 → TFTP 服务器”，选择根目录和 UDP 端口（默认 69）。设备通过
             <code>tftp -g -r 文件名 服务器IP</code> 下载，或 <code>tftp -p</code> 上传。</p>

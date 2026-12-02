@@ -4,6 +4,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 BASE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE))
@@ -12,20 +13,25 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
 os.environ["SERIALTRANSFER_CONFIG"] = str(BASE / ".tmp" / "ui_test_settings.ini")
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QMimeData, Qt, QUrl
 from PyQt6.QtGui import QPalette
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QMessageBox, QTabWidget
 
 from serialtransfer.app import create_application
+from serialtransfer.core.protocols.kermit import KermitReceiver
+from serialtransfer.core.protocols.ymodem import YmodemReceiver
+from serialtransfer.core.protocols.zmodem import ZmodemReceiver
 from serialtransfer.core.serial_transport import MAX_BAUDRATE, MIN_BAUDRATE, SerialConfig
 from serialtransfer.ui.dialogs import (
     AsciiSendDialog,
     OptionsDialog,
+    ProtocolChooseDialog,
     SerialSettingsDialog,
     TransferDialog,
     ZmodemUploadDialog,
 )
+from serialtransfer.ui.main_window import MainWindow
 from serialtransfer.ui.terminal import TerminalView
 from tests.tmpdir import make_temp_dir, remove_temp_dir
 
@@ -127,7 +133,149 @@ class TestUI(unittest.TestCase):
         values = dialog.values()
         self.assertEqual(values["encoding"], "utf-8")
         self.assertTrue(values["auto_receive"])
+        self.assertIn("download_dir", values)
+        self.assertIn("overwrite", values)
+
+        tabs = dialog.findChild(QTabWidget)
+        titles = [tabs.tabText(i) for i in range(tabs.count())]
+        self.assertIn("接收", titles)
+        self.assertIn("ZMODEM", titles)
         dialog.close()
+
+    def test_receive_dir_is_shared_by_all_protocols(self):
+        """默认接收目录对所有接收协议生效，并会在需要时自动创建。"""
+        temp = make_temp_dir()
+        original = self.window.options.get("download_dir")
+        try:
+            target = temp / "inbox"
+            self.window.options["download_dir"] = str(target)
+            self.assertEqual(self.window._receive_dir(), os.path.normpath(str(target)))
+            self.assertTrue(target.is_dir())
+
+            for cls in (KermitReceiver, YmodemReceiver, ZmodemReceiver):
+                self.assertTrue(cls.destination_mutable, cls.__name__)
+
+            first = temp / "first"
+            second = temp / "second"
+            first.mkdir()
+            second.mkdir()
+            receiver = YmodemReceiver(None, str(first))
+            self.assertEqual(Path(receiver._destination("a.bin", 4)).parent, first)
+            receiver.set_destination(str(second))
+            self.assertEqual(receiver.directory, os.path.abspath(str(second)))
+            self.assertEqual(Path(receiver._destination("b.bin", 4)).parent, second)
+        finally:
+            self.window.options["download_dir"] = original
+            remove_temp_dir(temp)
+
+    def test_protocol_choose_dialog(self):
+        temp = make_temp_dir()
+        try:
+            first = temp / "a.bin"
+            first.write_bytes(b"x" * 10)
+            second = temp / "b.txt"
+            second.write_bytes(b"y" * 20)
+
+            multi = ProtocolChooseDialog([str(first), str(second)])
+            self.assertEqual(multi.protocol_combo.currentData(), "zmodem")
+            model = multi.protocol_combo.model()
+            xmodem_row = multi.protocol_combo.findData("xmodem")
+            self.assertFalse(model.item(xmodem_row).isEnabled())
+            self.assertTrue(model.item(multi.protocol_combo.findData("ymodem")).isEnabled())
+            self.assertEqual(multi.file_list.count(), 2)
+
+            single = ProtocolChooseDialog([str(first)])
+            self.assertTrue(single.protocol_combo.model()
+                            .item(single.protocol_combo.findData("xmodem")).isEnabled())
+            single.protocol_combo.setCurrentIndex(
+                single.protocol_combo.findData("xmodem")
+            )
+            self.assertFalse(single.command_edit.isEnabled())
+            single.protocol_combo.setCurrentIndex(
+                single.protocol_combo.findData("zmodem")
+            )
+            self.assertTrue(single.command_edit.isEnabled())
+            single._start()
+            self.assertEqual(single.protocol, "zmodem")
+            multi.close()
+            single.close()
+        finally:
+            remove_temp_dir(temp)
+
+    def test_dropped_files_need_connection(self):
+        temp = make_temp_dir()
+        try:
+            path = temp / "drop.bin"
+            path.write_bytes(b"1")
+            mime = QMimeData()
+            mime.setUrls([QUrl.fromLocalFile(str(path))])
+            files = MainWindow._dropped_local_files(mime)
+            self.assertEqual(files, [str(path)])
+
+            warnings = []
+            original = QMessageBox.warning
+            QMessageBox.warning = staticmethod(
+                lambda *args, **kwargs: warnings.append(args[2])
+            )
+            try:
+                self.assertFalse(self.window.transport.is_open)
+                self.window._handle_dropped_files(files)
+            finally:
+                QMessageBox.warning = original
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("串口", warnings[0])
+        finally:
+            remove_temp_dir(temp)
+
+    def test_terminal_ignores_drops(self):
+        """终端不接收拖放，事件交给主窗口弹协议选择框。"""
+        self.assertFalse(self.window.terminal.acceptDrops())
+        self.assertFalse(self.window.terminal.viewport().acceptDrops())
+        self.assertTrue(self.window.acceptDrops())
+
+    def test_drop_dispatch_uses_chosen_protocol(self):
+        """拖放 → 选协议 → 调用对应协议的发送入口。"""
+        temp = make_temp_dir()
+        names = ("_start_zmodem_send", "_start_ymodem", "_start_xmodem",
+                 "_start_kermit", "_start_binary", "_start_ascii")
+        originals = {name: getattr(self.window, name) for name in names}
+        calls = []
+        transport = self.window.transport
+        try:
+            first = temp / "a.bin"
+            first.write_bytes(b"x" * 8)
+            second = temp / "b.bin"
+            second.write_bytes(b"y" * 8)
+
+            for name in names:
+                setattr(self.window, name,
+                        lambda *args, _name=name, **kwargs: calls.append((_name, args)))
+
+            self.window.transport = type("FakeTransport", (), {"is_open": True})()
+            self.window._busy = False
+
+            with mock.patch.object(ProtocolChooseDialog, "exec",
+                                   return_value=ProtocolChooseDialog.DialogCode.Accepted):
+                self.window._handle_dropped_files([str(first), str(second)])
+
+            self.assertEqual(len(calls), 1)
+            name, args = calls[0]
+            self.assertEqual(name, "_start_zmodem_send")
+            self.assertEqual(args[0], [str(first), str(second)])
+
+            calls.clear()
+            self.window._send_files_via("ymodem", [str(first), str(second)])
+            self.window._send_files_via("xmodem", [str(first), str(second)])
+            self.window._send_files_via("binary", [str(first)])
+            self.assertEqual([c[0] for c in calls],
+                             ["_start_ymodem", "_start_xmodem", "_start_binary"])
+            self.assertEqual(calls[1][1], (str(first),))
+        finally:
+            for name, func in originals.items():
+                setattr(self.window, name, func)
+            self.window.transport = transport
+            self.window._busy = False
+            remove_temp_dir(temp)
 
 
 if __name__ == "__main__":

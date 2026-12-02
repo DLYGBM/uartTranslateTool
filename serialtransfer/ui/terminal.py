@@ -249,6 +249,14 @@ class TerminalView(QPlainTextEdit):
         if self.local_echo:
             self._insert_text(text.replace("\r", "\n"))
 
+    # -- 拖放 -------------------------------------------------------------
+    def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt 接口
+        # 交给主窗口处理：拖入文件后弹协议选择框，而不是把文本插进终端。
+        event.ignore()
+
+    def dropEvent(self, event) -> None:  # noqa: N802 - Qt 接口
+        event.ignore()
+
     # -- 右键菜单 ---------------------------------------------------------
     def _show_menu(self, pos) -> None:
         menu = QMenu(self)

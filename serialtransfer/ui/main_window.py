@@ -49,6 +49,7 @@ from .dialogs import (
     AsciiSendDialog,
     HelpDialog,
     OptionsDialog,
+    ProtocolChooseDialog,
     SerialSettingsDialog,
     TftpDialog,
     TransferDialog,
@@ -73,6 +74,7 @@ class MainWindow(QMainWindow):
             self.setWindowIcon(QIcon(str(ICON_PATH)))
         self.resize(1120, 740)
         self.setMinimumSize(860, 560)
+        self.setAcceptDrops(True)
 
         self.settings = self._create_settings()
         self.options = self._load_options()
@@ -127,6 +129,7 @@ class MainWindow(QMainWindow):
             "handshake_timeout": 20,
             "frame_size": 4096,
             "remote_command": "",
+            "drop_protocol": "zmodem",
         }
         result = {}
         for key, default in defaults.items():
@@ -247,6 +250,8 @@ class MainWindow(QMainWindow):
         terminal_layout = QVBoxLayout(terminal_host)
         terminal_layout.setContentsMargins(12, 10, 12, 10)
         self.terminal = TerminalView()
+        self.terminal.setAcceptDrops(False)
+        self.terminal.viewport().setAcceptDrops(False)
         self.terminal.send.connect(self._send_terminal)
         self.terminal.local_echo = bool(self.options.get("local_echo", False))
         self.terminal.encoding = str(self.options.get("encoding", "utf-8"))
@@ -282,7 +287,8 @@ class MainWindow(QMainWindow):
             "1. 选择串口与波特率，点击“连接”\n"
             "2. 传输 → 启动 Zmodem 上传（对端会自动接收，无需命令行）\n"
             "3. 支持 ZMODEM / XMODEM / YMODEM / Kermit / ASCII / 二进制 / TFTP\n"
-            "4. 对端是 Linux shell 时，在上传列表里填写 rz -y\n\n"
+            "4. 把文件拖进窗口，可先选择协议再发送\n"
+            "5. 对端是 Linux shell 时，在上传列表里填写 rz -y\n\n"
         )
 
     def _fill_ports(self) -> None:
@@ -624,12 +630,10 @@ class MainWindow(QMainWindow):
     ) -> None:
         if self._busy:
             return
-        directory = directory or self.options["download_dir"]
-        try:
-            os.makedirs(directory, exist_ok=True)
-        except OSError as exc:
-            QMessageBox.critical(self, "ZMODEM 接收", f"无法创建接收目录：{exc}")
-            return
+        if directory is None:
+            directory = self._receive_dir("ZMODEM 接收")
+            if not directory:
+                return
         session = ZmodemReceiver(
             self.transport,
             directory,
@@ -677,17 +681,22 @@ class MainWindow(QMainWindow):
             return False
         return True
 
-    def _choose_receive_dir(self, title: str) -> Optional[str]:
-        """接收前选择保存目录，并记住为下次的默认目录。"""
-        start = self.options.get("download_dir") or _default_download_dir()
-        directory = QFileDialog.getExistingDirectory(
-            self, title, start, QFileDialog.Option.ShowDirsOnly
-        )
-        if not directory:
-            return None
+    def _receive_dir(self, title: str = "接收") -> Optional[str]:
+        """返回所有接收协议共用的默认目录，必要时创建。"""
+        configured = str(self.options.get("download_dir", "") or "").strip()
+        directory = os.path.expanduser(configured or _default_download_dir())
         directory = os.path.normpath(directory)
-        self.options["download_dir"] = directory
-        self.settings.setValue("options/download_dir", directory)
+        try:
+            os.makedirs(directory, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.critical(
+                self, title,
+                f"无法创建接收目录：\n{directory}\n{exc}\n\n"
+                "请到“工具 → 选项 → 接收”里换一个可写目录。",
+            )
+            return None
+        if directory != self.options.get("download_dir"):
+            self.options["download_dir"] = directory
         return directory
 
     def _send_ascii(self) -> None:
@@ -697,6 +706,10 @@ class MainWindow(QMainWindow):
         if dialog.exec() != AsciiSendDialog.DialogCode.Accepted:
             return
         path, newline, line_delay, char_delay = dialog.values()
+        self._start_ascii(path, newline, line_delay, char_delay)
+
+    def _start_ascii(self, path: str, newline: str = "none",
+                     line_delay: float = 0.0, char_delay: float = 0.0) -> None:
         try:
             session = AsciiSender(self.transport, path, newline=newline,
                                   line_delay=line_delay, char_delay=char_delay)
@@ -708,14 +721,16 @@ class MainWindow(QMainWindow):
     def _recv_ascii(self) -> None:
         if not self._require_connection():
             return
-        default = os.path.join(self.options["download_dir"], "ascii_receive.txt")
-        os.makedirs(self.options["download_dir"], exist_ok=True)
+        directory = self._receive_dir("ASCII 接收")
+        if not directory:
+            return
+        default = os.path.join(directory, "ascii_receive.txt")
         path, _ = QFileDialog.getSaveFileName(self, "接收 ASCII 到文件", default,
                                               "文本文件 (*.txt);;所有文件 (*.*)")
         if not path:
             return
-        directory, name = os.path.split(path)
-        session = RawReceiver(self.transport, directory, name, overwrite=True)
+        folder, name = os.path.split(path)
+        session = RawReceiver(self.transport, folder, name, overwrite=True)
         self._start_session(session, "ASCII 接收", destination=path)
 
     def _send_binary(self) -> None:
@@ -725,6 +740,9 @@ class MainWindow(QMainWindow):
                                               "所有文件 (*.*)")
         if not path:
             return
+        self._start_binary(path)
+
+    def _start_binary(self, path: str) -> None:
         try:
             session = BinarySender(self.transport, path)
         except Exception as exc:  # noqa: BLE001
@@ -739,6 +757,9 @@ class MainWindow(QMainWindow):
                                                 "所有文件 (*.*)")
         if not paths:
             return
+        self._start_kermit(paths)
+
+    def _start_kermit(self, paths: list[str]) -> None:
         try:
             session = KermitSender(self.transport, paths)
         except Exception as exc:  # noqa: BLE001
@@ -749,13 +770,8 @@ class MainWindow(QMainWindow):
     def _recv_kermit(self) -> None:
         if not self._require_connection():
             return
-        directory = self._choose_receive_dir("选择 Kermit 接收目录")
+        directory = self._receive_dir("Kermit 接收")
         if not directory:
-            return
-        try:
-            os.makedirs(directory, exist_ok=True)
-        except OSError as exc:
-            QMessageBox.critical(self, "Kermit 接收", f"无法创建接收目录：{exc}")
             return
         session = KermitReceiver(self.transport, directory,
                                  overwrite=bool(self.options.get("overwrite", False)),
@@ -769,6 +785,9 @@ class MainWindow(QMainWindow):
                                               "所有文件 (*.*)")
         if not path:
             return
+        self._start_xmodem(path)
+
+    def _start_xmodem(self, path: str) -> None:
         try:
             session = XmodemSender(self.transport, path)
         except Exception as exc:  # noqa: BLE001
@@ -779,8 +798,9 @@ class MainWindow(QMainWindow):
     def _recv_xmodem(self) -> None:
         if not self._require_connection():
             return
-        directory = self.options["download_dir"]
-        os.makedirs(directory, exist_ok=True)
+        directory = self._receive_dir("XMODEM 接收")
+        if not directory:
+            return
         stamp = time.strftime("%Y%m%d_%H%M%S")
         path, _ = QFileDialog.getSaveFileName(
             self, "Xmodem 接收文件另存为",
@@ -799,6 +819,9 @@ class MainWindow(QMainWindow):
                                                 "所有文件 (*.*)")
         if not paths:
             return
+        self._start_ymodem(paths)
+
+    def _start_ymodem(self, paths: list[str]) -> None:
         try:
             session = YmodemSender(self.transport, paths)
         except Exception as exc:  # noqa: BLE001
@@ -809,13 +832,8 @@ class MainWindow(QMainWindow):
     def _recv_ymodem(self) -> None:
         if not self._require_connection():
             return
-        directory = self._choose_receive_dir("选择 Ymodem 接收目录")
+        directory = self._receive_dir("Ymodem 接收")
         if not directory:
-            return
-        try:
-            os.makedirs(directory, exist_ok=True)
-        except OSError as exc:
-            QMessageBox.critical(self, "Ymodem 接收", f"无法创建接收目录：{exc}")
             return
         session = YmodemReceiver(self.transport, directory,
                                  overwrite=bool(self.options.get("overwrite", False)))
@@ -824,10 +842,7 @@ class MainWindow(QMainWindow):
     def _recv_zmodem(self) -> None:
         if not self._require_connection():
             return
-        directory = self._choose_receive_dir("选择 ZMODEM 接收目录")
-        if not directory:
-            return
-        self._start_zmodem_receive(auto=False, directory=directory)
+        self._start_zmodem_receive(auto=False)
 
     def _start_zmodem_upload(self) -> None:
         if not self._require_connection():
@@ -862,6 +877,94 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "发送脚本", str(exc))
             return
         self._start_session(session, "发送脚本")
+
+    # ------------------------------------------------------------------
+    # 拖放传输：拖入文件后选择协议
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _dropped_local_files(mime) -> list[str]:
+        if not mime.hasUrls():
+            return []
+        files = []
+        for url in mime.urls():
+            if not url.isLocalFile():
+                continue
+            path = os.path.normpath(url.toLocalFile())
+            if os.path.exists(path):
+                files.append(path)
+        return files
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt 接口
+        if self._dropped_local_files(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802 - Qt 接口
+        if self._dropped_local_files(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event) -> None:  # noqa: N802 - Qt 接口
+        paths = self._dropped_local_files(event.mimeData())
+        event.acceptProposedAction()
+        if paths:
+            self._handle_dropped_files(paths)
+
+    def _handle_dropped_files(self, paths: list[str]) -> None:
+        files = [p for p in paths if os.path.isfile(p)]
+        skipped = len(paths) - len(files)
+        if not files:
+            QMessageBox.information(
+                self, "拖放传输",
+                "拖入的内容里没有可发送的文件。\n暂不支持直接拖入文件夹，请拖入文件。",
+            )
+            return
+        if not self.transport.is_open:
+            QMessageBox.warning(self, "拖放传输", "请先连接串口，再拖入文件。")
+            return
+        if self._busy:
+            QMessageBox.information(self, "拖放传输", "已有传输正在进行，请先等待完成或取消。")
+            return
+        dialog = ProtocolChooseDialog(
+            files,
+            protocol=str(self.options.get("drop_protocol", "zmodem")),
+            remote_command=str(self.options.get("remote_command", "")),
+            parent=self,
+        )
+        if dialog.exec() != ProtocolChooseDialog.DialogCode.Accepted:
+            self.terminal.append_message("已取消拖放传输", "#F59E0B")
+            return
+        protocol = str(dialog.protocol or "zmodem")
+        self.options["drop_protocol"] = protocol
+        self.settings.setValue("options/drop_protocol", protocol)
+        if skipped:
+            self.terminal.append_message(f"已忽略 {skipped} 个文件夹（只能拖入文件）", "#F59E0B")
+        self._send_files_via(protocol, files, dialog.remote_command)
+
+    def _send_files_via(self, protocol: str, paths: list[str],
+                        remote_command: str = "") -> None:
+        files = [p for p in paths if os.path.isfile(p)]
+        if not files:
+            QMessageBox.warning(self, "拖放传输", "没有有效的文件可发送。")
+            return
+        if protocol == "zmodem":
+            self.options["remote_command"] = remote_command
+            self.settings.setValue("options/remote_command", remote_command)
+            self._start_zmodem_send(files, remote_command)
+        elif protocol == "ymodem":
+            self._start_ymodem(files)
+        elif protocol == "xmodem":
+            self._start_xmodem(files[0])
+        elif protocol == "kermit":
+            self._start_kermit(files)
+        elif protocol == "binary":
+            self._start_binary(files[0])
+        elif protocol == "ascii":
+            self._start_ascii(files[0], "none", 0.0, 0.0)
+        else:
+            QMessageBox.warning(self, "拖放传输", f"不支持的协议：{protocol}")
 
     # ------------------------------------------------------------------
     # 工具

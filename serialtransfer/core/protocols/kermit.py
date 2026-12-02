@@ -276,6 +276,7 @@ class KermitSender(TransferSession):
 
 class KermitReceiver(TransferSession):
     name = "Kermit 接收"
+    destination_mutable = True
 
     def __init__(
         self,

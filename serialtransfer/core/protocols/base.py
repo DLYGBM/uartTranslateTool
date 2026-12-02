@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from typing import Optional
 
@@ -16,6 +17,13 @@ class TransferSession:
     """
 
     name = "传输"
+
+    #: 接收类会话的保存目录；发送类会话保持 None。
+    directory: Optional[str] = None
+
+    #: 是否支持传输过程中更改保存目录（按目录保存文件的接收类协议为 True）。
+    #: 单文件协议在开始时就已经确定了完整路径，无法中途切换。
+    destination_mutable = False
 
     def __init__(
         self,
@@ -32,6 +40,16 @@ class TransferSession:
 
     def request_cancel(self) -> None:
         self.cancel.set()
+
+    def set_destination(self, directory: str) -> str:
+        """切换保存目录，之后到达的文件写入新目录。
+
+        返回规范化后的绝对路径。目录不存在时会尝试创建。
+        """
+        target = os.path.abspath(os.path.expanduser(directory))
+        os.makedirs(target, exist_ok=True)
+        self.directory = target
+        return target
 
     def _check_cancel(self) -> None:
         if self.cancel.is_set():
