@@ -139,6 +139,15 @@ class ZHeader:
     hdr: bytes
 
 
+class FrameCrcError(ProtocolError):
+    """子包 CRC 校验失败。
+
+    出错时整帧（长度、数据、结束符、CRC）都已读完，字节流仍停在下一帧
+    的帧头处，因此**不能**再调用 ``_drain_frame()`` 丢弃后续字节，否则会把
+    对端重发过来的帧头吃掉，只能靠 20 秒超时重新握手。
+    """
+
+
 class ZmodemIO:
     """带缓冲的 ZMODEM 帧读取器。"""
 
@@ -303,7 +312,7 @@ class ZmodemIO:
             raise TransferTimeout("读取 ZMODEM CRC 超时")
         expected = (hi << 8) | lo
         if crc16(bytes(data)) != expected:
-            raise ProtocolError("ZMODEM 数据 CRC 校验失败")
+            raise FrameCrcError("ZMODEM 数据 CRC 校验失败")
         return bytes(data), end
 
     def read_raw_byte(self, timeout: float = 1.0) -> Optional[int]:
@@ -694,6 +703,8 @@ class ZmodemReceiver(TransferSession):
         self.escape_controls = escape_controls
         self.io = ZmodemIO(stream, self.cancel)
         self.skip_patterns = skip_patterns or []
+        #: 本次会话的数据帧错误次数：CRC 校验失败、帧错位要求重发都算一次。
+        self.frame_errors = 0
 
     def run(self) -> TransferResult:
         os.makedirs(self.directory, exist_ok=True)
@@ -756,7 +767,7 @@ class ZmodemReceiver(TransferSession):
         message = f"ZMODEM 接收完成：{len(saved)} 个文件，{human_size(total)}"
         if not saved:
             message = "ZMODEM 会话结束，没有收到文件"
-        return TransferResult(saved, total, message)
+        return TransferResult(saved, total, message, frame_errors=self.frame_errors)
 
     def _send_zrinit(self) -> None:
         # 标准布局：bufsize 低字节、高字节、保留、能力标志
@@ -815,6 +826,7 @@ class ZmodemReceiver(TransferSession):
                         offset = _from_u32(header.hdr)
                         if offset != received:
                             # 丢弃本帧，请求从已确认位置重发
+                            self.frame_errors += 1
                             self._drain_frame()
                             self.stream.write(make_hex_header(ZRPOS, _u32(received)))
                             continue
@@ -826,7 +838,14 @@ class ZmodemReceiver(TransferSession):
                                 frame.extend(data)
                                 if frame_end in (ZCRCW, ZCRCQ, ZCRCE):
                                     break
+                        except FrameCrcError:
+                            # 整帧已读完、字节流仍对齐，直接请求重发；
+                            # 这里若再 _drain_frame() 会吃掉重发帧的帧头。
+                            self.frame_errors += 1
+                            self.stream.write(make_hex_header(ZRPOS, _u32(received)))
+                            continue
                         except ProtocolError:
+                            self.frame_errors += 1
                             self._drain_frame()
                             self.stream.write(make_hex_header(ZRPOS, _u32(received)))
                             continue

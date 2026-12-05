@@ -165,6 +165,8 @@ class TransferResult:
     message: str = "完成"
     #: 传输耗时（秒），由 TransferWorker 在会话结束时填写。
     duration: float = 0.0
+    #: 数据帧错误次数（CRC 校验失败、帧错位要求重发等）；None 表示该协议不统计。
+    frame_errors: Optional[int] = None
 
 
 ProgressCallback = Callable[[Progress], None]
@@ -279,14 +281,15 @@ def average_speed(result: TransferResult) -> float:
 
 
 def format_transfer_summary(result: TransferResult) -> str:
-    """完成提示：原始消息 + 用时 + 平均速率。"""
-    message = result.message or "传输完成"
-    if result.duration <= 0:
-        return message
-    parts = [message, f"用时 {format_duration(result.duration)}"]
-    speed = average_speed(result)
-    if speed > 0 and result.duration >= 0.05:
-        parts.append(f"平均 {human_speed(speed)}")
+    """完成提示：原始消息 + 用时 + 平均速率 + 数据帧错误次数。"""
+    parts = [result.message or "传输完成"]
+    if result.duration > 0:
+        parts.append(f"用时 {format_duration(result.duration)}")
+        speed = average_speed(result)
+        if speed > 0 and result.duration >= 0.05:
+            parts.append(f"平均 {human_speed(speed)}")
+    if result.frame_errors is not None:
+        parts.append(f"数据帧错误 {result.frame_errors} 次")
     return "，".join(parts)
 
 

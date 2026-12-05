@@ -328,6 +328,8 @@ class TransferDialog(QDialog):
             summary.append(f"用时 {format_duration(result.duration)}")
         if speed > 0:
             summary.append(f"平均 {human_speed(speed)}")
+        if result.frame_errors is not None:
+            summary.append(f"数据帧错误 {result.frame_errors} 次")
         self.eta_label.setText("    ".join(summary))
         self.change_dir_button.setEnabled(False)
         self._set_close_button()

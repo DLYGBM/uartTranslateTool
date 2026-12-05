@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -7,11 +8,15 @@ BASE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE))
 sys.path.insert(0, str(BASE / "libs"))
 
+from serialtransfer.core.common import format_transfer_summary
 from serialtransfer.core.pipe import MemoryPipe
 from serialtransfer.core.protocols.zmodem import (
     MAX_WIRE_FRAME,
     ZCRCW,
     ZDATA,
+    ZEOF,
+    ZFILE,
+    ZFIN,
     ZmodemIO,
     ZmodemReceiver,
     ZmodemSender,
@@ -45,6 +50,32 @@ class ChunkStream:
         out = self.data[self.pos:self.pos + size]
         self.pos += size
         return out
+
+
+class ScriptedStream:
+    """预置字节流的假串口：接收端按脚本读取，写出的应答全部丢弃。
+
+    接收端是主动方（先发 ZRINIT，再等帧），因此只要把“对端会发的字节”
+    按顺序铺好，就能完整驱动一次接收会话。
+    """
+
+    def __init__(self, data: bytes):
+        self.data = data
+        self.pos = 0
+        self.written = bytearray()
+
+    def write(self, data: bytes) -> None:
+        self.written.extend(data)
+
+    def read(self, max_bytes: int, timeout: float) -> bytes:
+        if self.pos >= len(self.data):
+            time.sleep(min(timeout, 0.01))
+            return b""
+        out = self.data[self.pos:self.pos + max_bytes]
+        self.pos += len(out)
+        return out
+
+
 from tests.tmpdir import make_temp_dir, remove_temp_dir
 from tests.tutil import run_pair, sha256
 
@@ -86,6 +117,7 @@ class TestZmodem(unittest.TestCase):
             self.assertTrue(dst.exists(), dst)
             self.assertEqual(sha256(src), sha256(dst), src.name)
         self.assertEqual(tx.bytes_transferred, sum(p.stat().st_size for p in self.files))
+        self.assertEqual(rx.frame_errors, 0)
 
     def test_auto_command(self):
         """模拟远端 shell：收到 rz 命令后启动接收。"""
@@ -147,6 +179,59 @@ class TestZmodem(unittest.TestCase):
         self.assertEqual(len(data), 256)
         self.assertEqual(data, b"A" * 256)
         self.assertEqual(end, ZCRCW)
+
+    def test_frame_error_counted(self):
+        """一帧 CRC 出错应计一次数据帧错误，重发后仍能收全。"""
+        payload = b"A" * 256
+        sender = ZmodemSender(MemoryPipe().a, [str(self.files[1])])
+        good, _used = sender._build_data_frame(0, payload, False, ZCRCW)
+
+        bad = bytearray(good)
+        index = 100  # 落在 256 字节数据区中间，8-bit 直传不会被转义
+        self.assertEqual(bad[index], ord("A"))
+        bad[index] = ord("@")
+
+        info = b"err.bin\x00256 1700000000 100644 0 0\x00"
+        script = (
+            make_hex_header(ZFILE, b"\0\0\0\x01")
+            + make_subpacket(info, ZCRCW, False)
+            + bytes(bad)  # 首帧 CRC 错，接收端应请求重发
+            + good
+            + make_hex_header(ZEOF, _u32(len(payload)))
+            + make_hex_header(ZFIN)
+        )
+        out = self.dir / "err"
+        out.mkdir()
+        receiver = ZmodemReceiver(ScriptedStream(script), str(out), start_timeout=5)
+        result = receiver.run()
+
+        self.assertEqual(result.frame_errors, 1)
+        self.assertEqual((out / "err.bin").read_bytes(), payload)
+        self.assertIn("数据帧错误 1 次", format_transfer_summary(result))
+
+    def test_misplaced_frame_counted(self):
+        """帧起始偏移对不上（重复帧/错位帧）也应计一次数据帧错误。"""
+        payload = b"B" * 256
+        sender = ZmodemSender(MemoryPipe().a, [str(self.files[1])])
+        good, _used = sender._build_data_frame(0, payload, False, ZCRCW)
+        misplaced, _used = sender._build_data_frame(256, payload, False, ZCRCW)
+
+        info = b"offset.bin\x00256 1700000000 100644 0 0\x00"
+        script = (
+            make_hex_header(ZFILE, b"\0\0\0\x01")
+            + make_subpacket(info, ZCRCW, False)
+            + misplaced  # 期望偏移 0，却收到 256
+            + good
+            + make_hex_header(ZEOF, _u32(len(payload)))
+            + make_hex_header(ZFIN)
+        )
+        out = self.dir / "offset"
+        out.mkdir()
+        receiver = ZmodemReceiver(ScriptedStream(script), str(out), start_timeout=5)
+        result = receiver.run()
+
+        self.assertEqual(result.frame_errors, 1)
+        self.assertEqual((out / "offset.bin").read_bytes(), payload)
 
     def test_parse_info(self):
         name, size = parse_file_info(b"hello.bin\x00123 1700000000 100644 0 0\x00")
