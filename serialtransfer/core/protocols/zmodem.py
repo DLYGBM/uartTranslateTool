@@ -253,16 +253,26 @@ class ZmodemIO:
         return None
 
     def _consume_hex_terminator(self, deadline: float) -> None:
-        """十六进制头通常以 CR LF 结尾；只消费已经到达的字节，避免阻塞。"""
-        source = self._pushback if self._pushback else self._buf
-        if not source:
+        """吃掉十六进制头结尾的 CR LF。
+
+        必须等终止符真正到达再消费。串口一次 read 只拿到部分字节时，
+        如果头读完了而 CR LF 还在路上就直接返回，那个 0x0D 会被紧接着的
+        read_subpacket() 当成子包长度字节（13），整条字节流就此错位：
+        接收端于是反复要求重发同一数据段，发送端重发后再次撞上同样的切分，
+        连续几次就报“接收方连续要求重发同一数据段”而中止。
+        """
+        limit = min(deadline, time.monotonic() + 0.2)
+        value = self._raw_byte(limit)
+        if value is None:
             return
-        if source[0] == 0x0D:
-            source.pop(0)
-            if source and source[0] == 0x0A:
-                source.pop(0)
-        elif source[0] == 0x0A:
-            source.pop(0)
+        if value == 0x0D:  # CR，通常后面跟 LF
+            nxt = self._raw_byte(limit)
+            if nxt is not None and nxt != 0x0A:
+                self._pushback.append(nxt)
+        elif value == 0x0A:  # 只有 LF
+            return
+        else:  # 不是终止符，放回给下一次解析
+            self._pushback.append(value)
 
     def read_subpacket(self, timeout: float) -> tuple[bytes, int]:
         """读取一个数据子包，返回 (数据, 帧结束符)。出错抛 ProtocolError。"""

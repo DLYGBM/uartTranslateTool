@@ -10,13 +10,41 @@ sys.path.insert(0, str(BASE / "libs"))
 from serialtransfer.core.pipe import MemoryPipe
 from serialtransfer.core.protocols.zmodem import (
     MAX_WIRE_FRAME,
+    ZCRCW,
+    ZDATA,
+    ZmodemIO,
     ZmodemReceiver,
     ZmodemSender,
+    _u32,
     find_zmodem_request,
     make_hex_header,
+    make_subpacket,
     parse_file_info,
     ZRQINIT,
 )
+
+
+class ChunkStream:
+    """按指定块大小吐字节的假串口，用来模拟 read 只拿到部分数据。"""
+
+    def __init__(self, data: bytes, first_chunk: int):
+        self.data = data
+        self.pos = 0
+        self.first_chunk = first_chunk
+        self.reads = 0
+
+    def write(self, data: bytes) -> None:
+        pass
+
+    def read(self, max_bytes: int, timeout: float) -> bytes:
+        if self.pos >= len(self.data):
+            return b""
+        self.reads += 1
+        size = self.first_chunk if self.reads == 1 else max_bytes
+        size = min(size, max_bytes, len(self.data) - self.pos)
+        out = self.data[self.pos:self.pos + size]
+        self.pos += size
+        return out
 from tests.tmpdir import make_temp_dir, remove_temp_dir
 from tests.tutil import run_pair, sha256
 
@@ -97,6 +125,28 @@ class TestZmodem(unittest.TestCase):
         self.assertEqual(found[0], 5)
         self.assertEqual(found[1], ZRQINIT)
         self.assertIsNone(find_zmodem_request(b"noise only"))
+
+    def test_hex_terminator_arrives_late(self):
+        """头的 CR LF 晚于头部到达时不能被当成子包长度。
+
+        串口一次 read 只返回部分字节时，头读完了而 CR LF 还在路上；
+        旧实现直接放弃消费终止符，接下来的 read_subpacket() 会把 0x0D
+        当成子包长度 13，整条流错位，表现为对端反复要求重发同一数据段。
+        """
+        header = make_hex_header(ZDATA, _u32(0))
+        sub = make_subpacket(b"A" * 256, ZCRCW, False)
+        # 第一次只给到最后一个十六进制字符，CR LF 留到下一次读取
+        stream = ChunkStream(header + sub, first_chunk=len(header) - 2)
+        io = ZmodemIO(stream)
+
+        hdr = io.read_header(2.0)
+        self.assertIsNotNone(hdr)
+        self.assertEqual(hdr.htype, ZDATA)
+
+        data, end = io.read_subpacket(2.0)
+        self.assertEqual(len(data), 256)
+        self.assertEqual(data, b"A" * 256)
+        self.assertEqual(end, ZCRCW)
 
     def test_parse_info(self):
         name, size = parse_file_info(b"hello.bin\x00123 1700000000 100644 0 0\x00")

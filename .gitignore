@@ -21,3 +21,6 @@ venv/
 htmlcov/
 *.log
 recv/
+
+# DSH 修文件权限时的备份与审计记录（可删，删掉不影响程序）
+.dsh-acl-recovery/

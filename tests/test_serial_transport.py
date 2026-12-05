@@ -43,6 +43,12 @@ class TestBaudrate(unittest.TestCase):
         self.assertEqual(MAX_BAUDRATE, 15_000_000)
         self.assertEqual(STANDARD_BAUDRATES[-1], 15_000_000)
 
+    def test_list_is_sorted_and_contains_9m(self):
+        """下拉框按从小到大排列，且包含 9 Mbps（CH347 常用档位）。"""
+        self.assertEqual(list(STANDARD_BAUDRATES), sorted(STANDARD_BAUDRATES))
+        self.assertIn(9_000_000, STANDARD_BAUDRATES)
+        self.assertIn(8_000_000, STANDARD_BAUDRATES)
+
     def test_accepts_15m(self):
         self.assertEqual(validate_baudrate(15_000_000), 15_000_000)
         self.assertEqual(validate_baudrate(300), 300)
