@@ -170,7 +170,57 @@ class TestUI(unittest.TestCase):
             self.assertEqual(dialog.list_widget.count(), 1)
             self.assertTrue(dialog.start_button.isEnabled())
             self.assertEqual(dialog.paths, [str(f1)])
+            self.assertEqual(dialog.list_widget.item(0).checkState(), Qt.CheckState.Checked)
             dialog.close()
+        finally:
+            remove_temp_dir(temp)
+
+    def test_upload_dialog_checkboxes(self):
+        """只发送勾选的文件，未勾选的保留在列表里。"""
+        temp = make_temp_dir()
+        try:
+            first = temp / "a.bin"
+            first.write_bytes(b"x" * 100)
+            second = temp / "b.bin"
+            second.write_bytes(b"y" * 200)
+            dialog = ZmodemUploadDialog([str(first), str(second)], "")
+            self.assertEqual(dialog.checked_paths(), [str(first), str(second)])
+            self.assertIn("合计", dialog.total_label.text())
+
+            dialog.list_widget.item(1).setCheckState(Qt.CheckState.Unchecked)
+            self.assertEqual(dialog.checked_paths(), [str(first)])
+            self.assertEqual(dialog.paths, [str(first), str(second)])
+            self.assertIn("已勾选 1 个", dialog.total_label.text())
+            self.assertTrue(dialog.start_button.isEnabled())
+
+            dialog.list_widget.item(0).setCheckState(Qt.CheckState.Unchecked)
+            self.assertFalse(dialog.start_button.isEnabled())
+
+            warnings = []
+            original = QMessageBox.warning
+            QMessageBox.warning = staticmethod(
+                lambda *args, **kwargs: warnings.append(args[2])
+            )
+            try:
+                dialog._start()
+            finally:
+                QMessageBox.warning = original
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("勾选", warnings[0])
+
+            dialog.select_all_button.click()  # 全不选 → 全选
+            self.assertEqual(len(dialog.checked_paths()), 2)
+            dialog.list_widget.item(1).setCheckState(Qt.CheckState.Unchecked)
+            dialog._start()
+            self.assertEqual(dialog.selected, [str(first)])
+            dialog.close()
+
+            moved = ZmodemUploadDialog([str(first), str(second)], "")
+            moved.list_widget.item(1).setCheckState(Qt.CheckState.Unchecked)
+            moved.list_widget.setCurrentRow(1)
+            moved._move(-1)
+            self.assertEqual(moved.checked_paths(), [str(first)])
+            moved.close()
         finally:
             remove_temp_dir(temp)
 

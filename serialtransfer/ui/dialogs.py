@@ -415,16 +415,18 @@ class ZmodemUploadDialog(QDialog):
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
         self.setAcceptDrops(True)
         self.paths: list[str] = []
+        self.selected: list[str] = []
         self.remote_command = remote_command
 
         layout = QVBoxLayout(self)
-        title = QLabel("待上传文件（按列表顺序发送）")
+        title = QLabel("待上传文件（勾选后按列表顺序发送）")
         title.setObjectName("statusStrong")
         layout.addWidget(title)
 
         body = QHBoxLayout()
         self.list_widget = QListWidget()
         self.list_widget.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
+        self.list_widget.setToolTip("点复选框选择要发送的文件；不勾选的文件不会发送")
         body.addWidget(self.list_widget, 1)
 
         buttons = QVBoxLayout()
@@ -434,11 +436,13 @@ class ZmodemUploadDialog(QDialog):
         remove_btn.clicked.connect(self._remove_selected)
         clear_btn = QPushButton("清空")
         clear_btn.clicked.connect(self._clear)
+        self.select_all_button = QPushButton("全选")
+        self.select_all_button.clicked.connect(self._toggle_all)
         up_btn = QPushButton("上移")
         up_btn.clicked.connect(lambda: self._move(-1))
         down_btn = QPushButton("下移")
         down_btn.clicked.connect(lambda: self._move(1))
-        for btn in (add_btn, remove_btn, clear_btn, up_btn, down_btn):
+        for btn in (add_btn, remove_btn, clear_btn, self.select_all_button, up_btn, down_btn):
             btn.setMinimumWidth(96)
             buttons.addWidget(btn)
         buttons.addStretch(1)
@@ -450,8 +454,9 @@ class ZmodemUploadDialog(QDialog):
         layout.addWidget(self.total_label)
 
         hint = QLabel(
-            "点击“开始上传”后，本机立即发起 ZMODEM。两端都运行本软件时，对端会自动接收，"
-            "不需要在对端输入 rz；若对端是 Linux shell，可在下方填写 rz -y。"
+            "勾选要上传的文件，点击“开始上传”后本机立即发起 ZMODEM，只发送勾选的文件。"
+            "两端都运行本软件时，对端会自动接收，不需要在对端输入 rz；"
+            "若对端是 Linux shell，可在下方填写 rz -y。"
         )
         hint.setWordWrap(True)
         hint.setObjectName("hint")
@@ -476,6 +481,7 @@ class ZmodemUploadDialog(QDialog):
 
         for path in paths:
             self._append(path)
+        self.list_widget.itemChanged.connect(self._update_total)
         self._update_total()
 
     def _append(self, path: str) -> None:
@@ -487,8 +493,22 @@ class ZmodemUploadDialog(QDialog):
         size = os.path.getsize(path)
         item = QListWidgetItem(f"{os.path.basename(path)}    ({human_size(size)})")
         item.setData(Qt.ItemDataRole.UserRole, path)
+        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+        item.setCheckState(Qt.CheckState.Checked)
         item.setToolTip(path)
         self.list_widget.addItem(item)
+
+    def checked_paths(self) -> list[str]:
+        """按列表顺序返回被勾选的文件。"""
+        result: list[str] = []
+        for row in range(self.list_widget.count()):
+            item = self.list_widget.item(row)
+            if item.checkState() != Qt.CheckState.Checked:
+                continue
+            path = item.data(Qt.ItemDataRole.UserRole)
+            if path:
+                result.append(str(path))
+        return result
 
     def _add_files(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(self, "选择要上传的文件", "", "所有文件 (*.*)")
@@ -509,6 +529,16 @@ class ZmodemUploadDialog(QDialog):
         self.paths.clear()
         self._update_total()
 
+    def _toggle_all(self) -> None:
+        checked = self.checked_paths()
+        state = (Qt.CheckState.Unchecked if checked and len(checked) == len(self.paths)
+                 else Qt.CheckState.Checked)
+        self.list_widget.blockSignals(True)
+        for row in range(self.list_widget.count()):
+            self.list_widget.item(row).setCheckState(state)
+        self.list_widget.blockSignals(False)
+        self._update_total()
+
     def _move(self, delta: int) -> None:
         row = self.list_widget.currentRow()
         target = row + delta
@@ -519,19 +549,35 @@ class ZmodemUploadDialog(QDialog):
         self.list_widget.insertItem(target, item)
         self.list_widget.setCurrentRow(target)
 
-    def _update_total(self) -> None:
-        total = sum(os.path.getsize(p) for p in self.paths if os.path.isfile(p))
-        self.total_label.setText(f"共 {len(self.paths)} 个文件，合计 {human_size(total)}")
-        self.start_button.setEnabled(bool(self.paths))
+    def _update_total(self, *_args) -> None:
+        checked = self.checked_paths()
+        total_all = sum(os.path.getsize(p) for p in self.paths if os.path.isfile(p))
+        total_checked = sum(os.path.getsize(p) for p in checked if os.path.isfile(p))
+        if not self.paths:
+            text = "列表为空，请添加要上传的文件"
+        elif len(checked) == len(self.paths):
+            text = f"共 {len(self.paths)} 个文件，合计 {human_size(total_all)}"
+        else:
+            text = (f"共 {len(self.paths)} 个文件，已勾选 {len(checked)} 个，"
+                    f"合计 {human_size(total_checked)}")
+        self.total_label.setText(text)
+        self.start_button.setEnabled(bool(checked))
+        all_checked = bool(checked) and len(checked) == len(self.paths)
+        self.select_all_button.setText("全不选" if all_checked else "全选")
 
     def _start(self) -> None:
+        checked = self.checked_paths()
         if not self.paths:
             QMessageBox.warning(self, "ZMODEM 上传", "请先添加要上传的文件。")
             return
-        missing = [p for p in self.paths if not os.path.isfile(p)]
+        if not checked:
+            QMessageBox.warning(self, "ZMODEM 上传", "请至少勾选一个要上传的文件。")
+            return
+        missing = [p for p in checked if not os.path.isfile(p)]
         if missing:
             QMessageBox.warning(self, "ZMODEM 上传", "以下文件不存在：\n" + "\n".join(missing))
             return
+        self.selected = checked
         self.remote_command = self.command_edit.text().strip()
         self.accept()
 
@@ -1008,7 +1054,7 @@ class HelpDialog(QDialog):
             <h3>ZMODEM 上传（无需命令行）</h3>
             <ol>
               <li>接收端：保持终端打开，确认“工具 → 选项 → 自动接收 ZMODEM”已勾选。</li>
-              <li>发送端：把文件加入“ZMODEM 上传列表”，点击“启动 Zmodem 上传”。</li>
+              <li>发送端：把文件加入“ZMODEM 上传列表”，勾选要发送的项，点击“开始上传”。</li>
               <li>接收端会自动检测并弹出接收进度，文件保存到设置的接收目录。</li>
             </ol>
             <p>如果对端是 Linux shell：在“ZMODEM 上传列表”的“远端启动命令”中填 <code>rz -y</code>，

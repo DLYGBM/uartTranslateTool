@@ -361,6 +361,9 @@ class MainWindow(QMainWindow):
         self.act_upload_list = self._make_action("Zmodem 上传列表…", self._open_upload_list,
                                                  enabled=True)
         self.act_start_upload = self._make_action("启动 Zmodem 上传", self._start_zmodem_upload)
+        self.act_start_upload.setToolTip(
+            "发送上传列表中的全部文件；只想发其中几个，请用“Zmodem 上传列表…”勾选"
+        )
         self.act_tftp = self._make_action("启动 TFTP 服务器…", self._open_tftp, enabled=True)
 
         self.act_script = self._make_action("发送脚本文件…", self._send_script)
@@ -861,7 +864,8 @@ class MainWindow(QMainWindow):
         self._save_settings()
         if not self._require_connection():
             return
-        self._start_zmodem_send(self.upload_paths, dialog.remote_command)
+        # 只发送勾选的文件；未勾选的仍保留在列表里，方便下次再选
+        self._start_zmodem_send(list(dialog.selected), dialog.remote_command)
 
     def _send_script(self) -> None:
         if not self._require_connection():
