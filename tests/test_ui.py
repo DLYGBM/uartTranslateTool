@@ -290,6 +290,31 @@ class TestUI(unittest.TestCase):
         finally:
             remove_temp_dir(temp)
 
+    def test_start_upload_skips_unchecked(self):
+        """菜单里的“启动 Zmodem 上传”也遵守 upload 列表的勾选状态。"""
+        temp = make_temp_dir()
+        try:
+            first = temp / "a.bin"
+            first.write_bytes(b"a")
+            second = temp / "b.bin"
+            second.write_bytes(b"b")
+            window = self.window
+            saved_paths = window.upload_paths
+            saved_unchecked = window.unchecked_paths
+            try:
+                window.upload_paths = [str(first), str(second)]
+                window.unchecked_paths = [str(second)]
+                self.assertEqual(window._checked_upload_paths(), [str(first)])
+                window.unchecked_paths = [str(first)]
+                self.assertEqual(window._checked_upload_paths(), [str(second)])
+                window.unchecked_paths = []
+                self.assertEqual(window._checked_upload_paths(), [str(first), str(second)])
+            finally:
+                window.upload_paths = saved_paths
+                window.unchecked_paths = saved_unchecked
+        finally:
+            remove_temp_dir(temp)
+
     def test_options(self):
         dialog = OptionsDialog({"download_dir": str(BASE), "auto_receive": True})
         values = dialog.values()

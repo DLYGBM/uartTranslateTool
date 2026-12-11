@@ -382,7 +382,7 @@ class MainWindow(QMainWindow):
                                                  enabled=True)
         self.act_start_upload = self._make_action("启动 Zmodem 上传", self._start_zmodem_upload)
         self.act_start_upload.setToolTip(
-            "发送上传列表中的全部文件；只想发其中几个，请用“Zmodem 上传列表…”勾选"
+            "上传列表里勾选的文件（未勾选的不发）；要改勾选请用“Zmodem 上传列表…”"
         )
         self.act_tftp = self._make_action("启动 TFTP 服务器…", self._open_tftp, enabled=True)
 
@@ -867,13 +867,27 @@ class MainWindow(QMainWindow):
             return
         self._start_zmodem_receive(auto=False)
 
+    def _checked_upload_paths(self) -> list[str]:
+        """上传列表里当前勾选的文件，排除上次取消勾选的。"""
+        skipped = {os.path.normcase(os.path.abspath(p)) for p in self.unchecked_paths}
+        return [p for p in self.upload_paths
+                if os.path.normcase(os.path.abspath(p)) not in skipped]
+
     def _start_zmodem_upload(self) -> None:
         if not self._require_connection():
             return
         if not self.upload_paths:
             self._open_upload_list()
             return
-        self._start_zmodem_send(self.upload_paths, self.options.get("remote_command", ""))
+        paths = self._checked_upload_paths()
+        if not paths:
+            QMessageBox.information(
+                self, "ZMODEM 上传",
+                "上传列表里的文件都没勾选，请先在“Zmodem 上传列表…”里勾选要发送的文件。",
+            )
+            self._open_upload_list()
+            return
+        self._start_zmodem_send(paths, self.options.get("remote_command", ""))
 
     def _open_upload_list(self) -> None:
         dialog = ZmodemUploadDialog(
