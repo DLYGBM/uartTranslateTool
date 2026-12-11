@@ -225,7 +225,7 @@ class TestUI(unittest.TestCase):
             remove_temp_dir(temp)
 
     def test_upload_dialog_remembers_unchecked(self):
-        """取消勾选的文件，下次打开上传列表时仍是未勾选。"""
+        """点“确定”保存勾选，下次打开上传列表时仍是未勾选。"""
         temp = make_temp_dir()
         try:
             first = temp / "a.bin"
@@ -234,34 +234,88 @@ class TestUI(unittest.TestCase):
             second.write_bytes(b"y" * 200)
             third = temp / "c.bin"
             third.write_bytes(b"z" * 300)
-            saved: list[list[str]] = []
 
-            dialog = ZmodemUploadDialog([str(first), str(second)], "",
-                                        on_selection_changed=saved.append)
+            dialog = ZmodemUploadDialog([str(first), str(second)], "")
             dialog.list_widget.item(1).setCheckState(Qt.CheckState.Unchecked)
-            self.assertEqual(saved[-1], [str(second)])
-            dialog.close()
+            dialog.ok_button.click()
+            self.assertEqual(dialog.result(), ZmodemUploadDialog.DialogCode.Accepted)
+            self.assertFalse(dialog.start_transfer)
+            self.assertEqual(dialog.unchecked_paths(), [str(second)])
 
             # 新加入的文件默认勾选，上次取消的仍然取消
             again = ZmodemUploadDialog([str(first), str(second), str(third)], "",
-                                       unchecked=saved[-1],
-                                       on_selection_changed=saved.append)
+                                       unchecked=dialog.unchecked_paths())
             self.assertEqual(again.checked_paths(), [str(first), str(third)])
             self.assertEqual(again.unchecked_paths(), [str(second)])
             self.assertIn("已勾选 2 个", again.total_label.text())
 
-            # 全不选会把状态一起记下来
+            # 全不选后点“确定”，状态一并保存
             again.list_widget.item(0).setCheckState(Qt.CheckState.Unchecked)
             again.list_widget.item(2).setCheckState(Qt.CheckState.Unchecked)
-            again._toggle_all()  # 一个都没勾时点“全选”
-            self.assertEqual(len(again.checked_paths()), 3)
-            self.assertEqual(saved[-1], [])
+            again.ok_button.click()
+            self.assertEqual(again.unchecked_paths(), [str(first), str(second), str(third)])
 
             # 清空列表后不再记住已移除的文件
-            again.list_widget.item(1).setCheckState(Qt.CheckState.Unchecked)
-            again._clear()
-            self.assertEqual(saved[-1], [])
-            again.close()
+            cleared = ZmodemUploadDialog([str(first), str(second)], "", unchecked=again.unchecked_paths())
+            self.assertEqual(cleared.checked_paths(), [])
+            cleared._clear()
+            cleared.ok_button.click()
+            self.assertEqual(cleared.paths, [])
+            self.assertEqual(cleared.unchecked_paths(), [])
+        finally:
+            remove_temp_dir(temp)
+
+    def test_upload_dialog_ok_saves_removals(self):
+        """点“确定”后，被移出的文件不再回到上传列表。"""
+        temp = make_temp_dir()
+        try:
+            first = temp / "a.bin"
+            first.write_bytes(b"x" * 100)
+            second = temp / "b.bin"
+            second.write_bytes(b"y" * 200)
+
+            dialog = ZmodemUploadDialog([str(first), str(second)], "")
+            dialog.list_widget.setCurrentRow(1)
+            dialog._remove_selected()
+            self.assertEqual(dialog.paths, [str(first)])
+            dialog.ok_button.click()
+
+            window = self.window
+            saved_paths = window.upload_paths
+            saved_unchecked = window.unchecked_paths
+            saved_command = window.options.get("remote_command", "")
+            try:
+                self.assertFalse(window._save_upload_dialog(dialog))
+                self.assertEqual(window.upload_paths, [str(first)])
+                self.assertEqual(window.unchecked_paths, [])
+                # 重新打开列表只剩一个文件
+                reopened = ZmodemUploadDialog(window.upload_paths, "",
+                                             unchecked=window.unchecked_paths)
+                self.assertEqual(reopened.paths, [str(first)])
+                reopened.close()
+            finally:
+                window.upload_paths = saved_paths
+                window._remember_unchecked(saved_unchecked)
+                window.options["remote_command"] = saved_command
+                window._save_settings()
+        finally:
+            remove_temp_dir(temp)
+
+    def test_upload_dialog_start_flag(self):
+        """点“开始上传”才置 start_transfer，取消则两者都不生效。"""
+        temp = make_temp_dir()
+        try:
+            first = temp / "a.bin"
+            first.write_bytes(b"x" * 10)
+            dialog = ZmodemUploadDialog([str(first)], "")
+            dialog._start()
+            self.assertTrue(dialog.start_transfer)
+            self.assertEqual(dialog.selected, [str(first)])
+
+            cancelled = ZmodemUploadDialog([str(first)], "")
+            cancelled.reject()
+            self.assertFalse(cancelled.start_transfer)
+            self.assertEqual(cancelled.selected, [])
         finally:
             remove_temp_dir(temp)
 

@@ -889,22 +889,27 @@ class MainWindow(QMainWindow):
             return
         self._start_zmodem_send(paths, self.options.get("remote_command", ""))
 
+    def _save_upload_dialog(self, dialog: ZmodemUploadDialog) -> bool:
+        """保存上传列表的改动（列表、勾选、远端命令），返回是否要立即发送。"""
+        self.upload_paths = list(dialog.paths)
+        self._remember_unchecked(dialog.unchecked_paths())
+        self.options["remote_command"] = dialog.remote_command
+        self._save_settings()
+        return bool(dialog.start_transfer)
+
     def _open_upload_list(self) -> None:
         dialog = ZmodemUploadDialog(
             self.upload_paths,
             self.options.get("remote_command", ""),
             self,
             unchecked=self.unchecked_paths,
-            on_selection_changed=self._remember_unchecked,
         )
-        accepted = dialog.exec() == ZmodemUploadDialog.DialogCode.Accepted
-        # 勾选状态无论确认还是取消都保存，下次打开时还原
-        self._save_settings()
-        if not accepted:
+        if dialog.exec() != ZmodemUploadDialog.DialogCode.Accepted:
+            # 取消：本次的添加、移出、勾选改动全部作废
             return
-        self.upload_paths = list(dialog.paths)
-        self.options["remote_command"] = dialog.remote_command
-        self._save_settings()
+        # “确定”和“开始上传”都会保存列表、勾选与远端命令
+        if not self._save_upload_dialog(dialog):
+            return
         if not self._require_connection():
             return
         # 只发送勾选的文件；未勾选的仍保留在列表里，方便下次再选
