@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import time
-from typing import Optional
+from typing import Callable, Iterable, Optional
 
 from PyQt6.QtCore import Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices, QFont, QIntValidator
@@ -409,8 +409,15 @@ class TransferDialog(QDialog):
             event.accept()
 
 
+def _file_key(path: str) -> str:
+    """用于比对“同一个文件”的键：绝对路径、忽略大小写。"""
+    return os.path.normcase(os.path.abspath(os.path.expanduser(path)))
+
+
 class ZmodemUploadDialog(QDialog):
-    def __init__(self, paths: list[str], remote_command: str, parent=None) -> None:
+    def __init__(self, paths: list[str], remote_command: str, parent=None,
+                 unchecked: Optional[Iterable[str]] = None,
+                 on_selection_changed: Optional[Callable[[list[str]], None]] = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("ZMODEM 上传列表")
         self.setMinimumSize(660, 460)
@@ -419,6 +426,9 @@ class ZmodemUploadDialog(QDialog):
         self.paths: list[str] = []
         self.selected: list[str] = []
         self.remote_command = remote_command
+        # 上次被取消勾选的文件：再次打开窗口时保持未勾选，新加入的文件默认勾选
+        self._unchecked_keys: set[str] = {_file_key(p) for p in (unchecked or ())}
+        self.on_selection_changed = on_selection_changed
 
         layout = QVBoxLayout(self)
         title = QLabel("待上传文件（勾选后按列表顺序发送）")
@@ -457,6 +467,7 @@ class ZmodemUploadDialog(QDialog):
 
         hint = QLabel(
             "勾选要上传的文件，点击“开始上传”后本机立即发起 ZMODEM，只发送勾选的文件。"
+            "取消勾选的会记住，下次打开列表时保持不勾选。"
             "两端都运行本软件时，对端会自动接收，不需要在对端输入 rz；"
             "若对端是 Linux shell，可在下方填写 rz -y。"
         )
@@ -483,7 +494,7 @@ class ZmodemUploadDialog(QDialog):
 
         for path in paths:
             self._append(path)
-        self.list_widget.itemChanged.connect(self._update_total)
+        self.list_widget.itemChanged.connect(self._on_item_changed)
         self._update_total()
 
     def _append(self, path: str) -> None:
@@ -496,7 +507,9 @@ class ZmodemUploadDialog(QDialog):
         item = QListWidgetItem(f"{os.path.basename(path)}    ({human_size(size)})")
         item.setData(Qt.ItemDataRole.UserRole, path)
         item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-        item.setCheckState(Qt.CheckState.Checked)
+        state = (Qt.CheckState.Unchecked if _file_key(path) in self._unchecked_keys
+                 else Qt.CheckState.Checked)
+        item.setCheckState(state)
         item.setToolTip(path)
         self.list_widget.addItem(item)
 
@@ -512,6 +525,29 @@ class ZmodemUploadDialog(QDialog):
                 result.append(str(path))
         return result
 
+    def unchecked_paths(self) -> list[str]:
+        """按列表顺序返回未勾选的文件，用于下次打开时还原。"""
+        result: list[str] = []
+        for row in range(self.list_widget.count()):
+            item = self.list_widget.item(row)
+            if item.checkState() == Qt.CheckState.Checked:
+                continue
+            path = item.data(Qt.ItemDataRole.UserRole)
+            if path:
+                result.append(str(path))
+        return result
+
+    def _on_item_changed(self, *_args) -> None:
+        self._notify_selection()
+        self._update_total()
+
+    def _notify_selection(self) -> None:
+        """把当前勾选状态交回主窗口保存，取消、关闭窗口也能记住。"""
+        unchecked = self.unchecked_paths()
+        self._unchecked_keys = {_file_key(p) for p in unchecked}
+        if self.on_selection_changed is not None:
+            self.on_selection_changed(unchecked)
+
     def _add_files(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(self, "选择要上传的文件", "", "所有文件 (*.*)")
         for path in files:
@@ -524,11 +560,13 @@ class ZmodemUploadDialog(QDialog):
             return
         self.list_widget.takeItem(row)
         del self.paths[row]
+        self._notify_selection()
         self._update_total()
 
     def _clear(self) -> None:
         self.list_widget.clear()
         self.paths.clear()
+        self._notify_selection()
         self._update_total()
 
     def _toggle_all(self) -> None:
@@ -539,6 +577,7 @@ class ZmodemUploadDialog(QDialog):
         for row in range(self.list_widget.count()):
             self.list_widget.item(row).setCheckState(state)
         self.list_widget.blockSignals(False)
+        self._notify_selection()
         self._update_total()
 
     def _move(self, delta: int) -> None:
@@ -1056,7 +1095,8 @@ class HelpDialog(QDialog):
             <h3>ZMODEM 上传（无需命令行）</h3>
             <ol>
               <li>接收端：保持终端打开，确认“工具 → 选项 → 自动接收 ZMODEM”已勾选。</li>
-              <li>发送端：把文件加入“ZMODEM 上传列表”，勾选要发送的项，点击“开始上传”。</li>
+              <li>发送端：把文件加入“ZMODEM 上传列表”，勾选要发送的项，点击“开始上传”。
+                  勾选状态会被记住，下次打开列表时和上次一样（新加入的文件默认勾选）。</li>
               <li>接收端会自动检测并弹出接收进度，文件保存到设置的接收目录。</li>
             </ol>
             <p>如果对端是 Linux shell：在“ZMODEM 上传列表”的“远端启动命令”中填 <code>rz -y</code>，

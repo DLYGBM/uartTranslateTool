@@ -80,6 +80,7 @@ class MainWindow(QMainWindow):
         self.options = self._load_options()
         self.serial_config = self._load_serial_config()
         self.upload_paths: list[str] = self._load_upload_list()
+        self.unchecked_paths: list[str] = self._load_unchecked()
         self.transport = SerialTransport()
         self.worker: Optional[TransferWorker] = None
         self.transfer_dialog: Optional[TransferDialog] = None
@@ -167,6 +168,24 @@ class MainWindow(QMainWindow):
                 result.append(str(item))
         return result
 
+    def _load_unchecked(self) -> list[str]:
+        """读取上次取消勾选的文件，下次打开上传列表时还原。"""
+        value = self.settings.value("zmodem/unchecked", [])
+        if isinstance(value, str):
+            value = [value] if value else []
+        result = []
+        for item in value or []:
+            if not item:
+                continue
+            path = os.path.normpath(str(item))
+            if os.path.isfile(path):
+                result.append(path)
+        return result
+
+    def _remember_unchecked(self, paths: list[str]) -> None:
+        """上传列表每次勾选变化都记下来，点取消也不会丢。"""
+        self.unchecked_paths = [os.path.normpath(p) for p in paths]
+
     def _save_settings(self) -> None:
         cfg = self.serial_config
         self.settings.setValue("serial/port", cfg.port)
@@ -180,6 +199,7 @@ class MainWindow(QMainWindow):
         for key, value in self.options.items():
             self.settings.setValue(f"options/{key}", value)
         self.settings.setValue("zmodem/upload_list", self.upload_paths)
+        self.settings.setValue("zmodem/unchecked", self.unchecked_paths)
         self.settings.setValue("window/geometry", self.saveGeometry())
         self.settings.sync()
 
@@ -856,8 +876,17 @@ class MainWindow(QMainWindow):
         self._start_zmodem_send(self.upload_paths, self.options.get("remote_command", ""))
 
     def _open_upload_list(self) -> None:
-        dialog = ZmodemUploadDialog(self.upload_paths, self.options.get("remote_command", ""), self)
-        if dialog.exec() != ZmodemUploadDialog.DialogCode.Accepted:
+        dialog = ZmodemUploadDialog(
+            self.upload_paths,
+            self.options.get("remote_command", ""),
+            self,
+            unchecked=self.unchecked_paths,
+            on_selection_changed=self._remember_unchecked,
+        )
+        accepted = dialog.exec() == ZmodemUploadDialog.DialogCode.Accepted
+        # 勾选状态无论确认还是取消都保存，下次打开时还原
+        self._save_settings()
+        if not accepted:
             return
         self.upload_paths = list(dialog.paths)
         self.options["remote_command"] = dialog.remote_command

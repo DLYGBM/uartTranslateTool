@@ -224,6 +224,72 @@ class TestUI(unittest.TestCase):
         finally:
             remove_temp_dir(temp)
 
+    def test_upload_dialog_remembers_unchecked(self):
+        """取消勾选的文件，下次打开上传列表时仍是未勾选。"""
+        temp = make_temp_dir()
+        try:
+            first = temp / "a.bin"
+            first.write_bytes(b"x" * 100)
+            second = temp / "b.bin"
+            second.write_bytes(b"y" * 200)
+            third = temp / "c.bin"
+            third.write_bytes(b"z" * 300)
+            saved: list[list[str]] = []
+
+            dialog = ZmodemUploadDialog([str(first), str(second)], "",
+                                        on_selection_changed=saved.append)
+            dialog.list_widget.item(1).setCheckState(Qt.CheckState.Unchecked)
+            self.assertEqual(saved[-1], [str(second)])
+            dialog.close()
+
+            # 新加入的文件默认勾选，上次取消的仍然取消
+            again = ZmodemUploadDialog([str(first), str(second), str(third)], "",
+                                       unchecked=saved[-1],
+                                       on_selection_changed=saved.append)
+            self.assertEqual(again.checked_paths(), [str(first), str(third)])
+            self.assertEqual(again.unchecked_paths(), [str(second)])
+            self.assertIn("已勾选 2 个", again.total_label.text())
+
+            # 全不选会把状态一起记下来
+            again.list_widget.item(0).setCheckState(Qt.CheckState.Unchecked)
+            again.list_widget.item(2).setCheckState(Qt.CheckState.Unchecked)
+            again._toggle_all()  # 一个都没勾时点“全选”
+            self.assertEqual(len(again.checked_paths()), 3)
+            self.assertEqual(saved[-1], [])
+
+            # 清空列表后不再记住已移除的文件
+            again.list_widget.item(1).setCheckState(Qt.CheckState.Unchecked)
+            again._clear()
+            self.assertEqual(saved[-1], [])
+            again.close()
+        finally:
+            remove_temp_dir(temp)
+
+    def test_unchecked_state_survives_restart(self):
+        """勾选状态写进配置文件，重启后读得回来。"""
+        temp = make_temp_dir()
+        try:
+            keep = temp / "keep.bin"
+            keep.write_bytes(b"k" * 10)
+            skip = temp / "skip.bin"
+            skip.write_bytes(b"s" * 10)
+            window = self.window
+            original = window.unchecked_paths
+            try:
+                window._remember_unchecked([str(skip)])
+                window._save_settings()
+                self.assertEqual(window._load_unchecked(), [str(skip)])
+
+                # 文件被删掉后不再记录，避免配置里残留无效路径
+                skip.unlink()
+                self.assertEqual(window._load_unchecked(), [])
+            finally:
+                window._remember_unchecked(original)
+                window._save_settings()
+            self.assertTrue(keep.is_file())
+        finally:
+            remove_temp_dir(temp)
+
     def test_options(self):
         dialog = OptionsDialog({"download_dir": str(BASE), "auto_receive": True})
         values = dialog.values()
