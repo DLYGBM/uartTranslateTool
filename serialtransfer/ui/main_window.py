@@ -55,6 +55,7 @@ from .dialogs import (
     TransferDialog,
     ZmodemUploadDialog,
 )
+from .quick_send import QuickSendDock
 from .terminal import TerminalView
 from .workers import TransferWorker
 
@@ -200,6 +201,7 @@ class MainWindow(QMainWindow):
             self.settings.setValue(f"options/{key}", value)
         self.settings.setValue("zmodem/upload_list", self.upload_paths)
         self.settings.setValue("zmodem/unchecked", self.unchecked_paths)
+        self.settings.setValue("window/quick_dock", self.quick_dock.isVisible())
         self.settings.setValue("window/geometry", self.saveGeometry())
         self.settings.sync()
 
@@ -282,6 +284,16 @@ class MainWindow(QMainWindow):
         root.addWidget(terminal_host, 1)
         self.setCentralWidget(central)
 
+        # 右侧常驻的“快速发送”面板：不用每次点菜单去开上传列表
+        self.quick_dock = QuickSendDock(self)
+        self.quick_dock.set_files(self.upload_paths, self.unchecked_paths)
+        self.quick_dock.send_requested.connect(self._quick_send)
+        self.quick_dock.state_changed.connect(self._quick_state_changed)
+        self.quick_dock.more_requested.connect(self._open_upload_list)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.quick_dock)
+        visible = bool(self.settings.value("window/quick_dock", True, type=bool))
+        self.quick_dock.setVisible(visible)
+
         self.status_port = QLabel("COM—")
         self.status_port.setObjectName("statusStrong")
         self.status_rx = QLabel("RX 0 B")
@@ -308,7 +320,8 @@ class MainWindow(QMainWindow):
             "2. 传输 → 启动 Zmodem 上传（对端会自动接收，无需命令行）\n"
             "3. 支持 ZMODEM / XMODEM / YMODEM / Kermit / ASCII / 二进制 / TFTP\n"
             "4. 把文件拖进窗口，可先选择协议再发送\n"
-            "5. 对端是 Linux shell 时，在上传列表里填写 rz -y\n\n"
+            "5. 右侧“快速发送”面板勾选文件即可直接上传（窗口 → 显示快速发送面板）\n"
+            "6. 对端是 Linux shell 时，在上传列表里填写 rz -y\n\n"
         )
 
     def _fill_ports(self) -> None:
@@ -394,6 +407,11 @@ class MainWindow(QMainWindow):
         self.act_clear = self._make_action("清屏", self._clear_terminal, enabled=True)
         self.act_top = self._make_action("窗口始终置顶", self._toggle_top, enabled=True)
         self.act_top.setCheckable(True)
+        self.act_quick_send = self._make_action("显示快速发送面板", self._set_quick_dock_visible,
+                                                shortcut="Ctrl+Shift+L", enabled=True)
+        self.act_quick_send.setCheckable(True)
+        self.act_quick_send.setChecked(self.quick_dock.isVisible())
+        self.quick_dock.visibilityChanged.connect(self.act_quick_send.setChecked)
         self.act_help = self._make_action("使用说明", self._open_help, enabled=True)
         self.act_about = self._make_action("关于", self._about, enabled=True)
 
@@ -447,6 +465,8 @@ class MainWindow(QMainWindow):
         window_menu = self.menuBar().addMenu("窗口(&W)")
         window_menu.addAction(self.act_clear)
         window_menu.addAction(self.act_top)
+        window_menu.addSeparator()
+        window_menu.addAction(self.act_quick_send)
 
         help_menu = self.menuBar().addMenu("帮助(&H)")
         help_menu.addAction(self.act_help)
@@ -867,6 +887,26 @@ class MainWindow(QMainWindow):
             return
         self._start_zmodem_receive(auto=False)
 
+    # ------------------------------------------------------------------
+    # 快速发送面板
+    # ------------------------------------------------------------------
+    def _set_quick_dock_visible(self, visible: bool) -> None:
+        self.quick_dock.setVisible(bool(visible))
+
+    def _quick_state_changed(self, paths, unchecked) -> None:
+        """面板里增删、勾选、排序后立即落盘，重启后与上次一致。"""
+        self.upload_paths = [os.path.normpath(p) for p in paths]
+        self._remember_unchecked(unchecked)
+        self._save_settings()
+
+    def _quick_send(self, paths) -> None:
+        if not paths:
+            QMessageBox.information(self, "快速发送", "请先勾选要发送的文件。")
+            return
+        if not self._require_connection():
+            return
+        self._start_zmodem_send(list(paths), self.options.get("remote_command", ""))
+
     def _checked_upload_paths(self) -> list[str]:
         """上传列表里当前勾选的文件，排除上次取消勾选的。"""
         skipped = {os.path.normcase(os.path.abspath(p)) for p in self.unchecked_paths}
@@ -895,6 +935,7 @@ class MainWindow(QMainWindow):
         self._remember_unchecked(dialog.unchecked_paths())
         self.options["remote_command"] = dialog.remote_command
         self._save_settings()
+        self.quick_dock.set_files(self.upload_paths, self.unchecked_paths)
         return bool(dialog.start_transfer)
 
     def _open_upload_list(self) -> None:
@@ -1124,6 +1165,7 @@ class MainWindow(QMainWindow):
         self.act_options.setEnabled(not busy)
         self.act_stop.setEnabled(busy)
         self.terminal.input_enabled = not busy
+        self.quick_dock.set_send_enabled(connected and not busy)
         if connected:
             cfg = self.transport.config or self.serial_config
             self.status_port.setText(

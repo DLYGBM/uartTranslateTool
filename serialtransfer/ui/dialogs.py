@@ -38,6 +38,7 @@ from ..core.common import (
     Progress,
     TransferResult,
     average_speed,
+    file_key,
     format_duration,
     format_eta,
     human_size,
@@ -411,7 +412,7 @@ class TransferDialog(QDialog):
 
 def _file_key(path: str) -> str:
     """用于比对“同一个文件”的键：绝对路径、忽略大小写。"""
-    return os.path.normcase(os.path.abspath(os.path.expanduser(path)))
+    return file_key(path)
 
 
 class ZmodemUploadDialog(QDialog):
@@ -1115,6 +1116,11 @@ class HelpDialog(QDialog):
             </ol>
             <p>如果对端是 Linux shell：在“ZMODEM 上传列表”的“远端启动命令”中填 <code>rz -y</code>，
             程序会先自动发送该命令再开始。</p>
+            <h3>快速发送面板</h3>
+            <p>窗口右侧的“快速发送”是常驻的上传列表：添加或拖入文件、勾选后点“开始上传”即可，
+            不需要每次走“传输”菜单。面板和“Zmodem 上传列表…”共用同一份列表与勾选状态，
+            改动会立即保存。点“更多…”打开完整列表（可填远端启动命令）。
+            面板可用“窗口 → 显示快速发送面板”（Ctrl+Shift+L）显示或隐藏，右上角 × 也能关掉。</p>
             <h3>XMODEM / YMODEM</h3>
             <p>接收端先点“接收 Xmodem/Ymodem”，发送端再点“发送 Xmodem/Ymodem”。
             XMODEM 不携带文件名；YMODEM 支持多文件与文件名。</p>

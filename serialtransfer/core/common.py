@@ -227,6 +227,11 @@ class ProgressReporter:
 # ---------------------------------------------------------------------------
 # 格式化
 # ---------------------------------------------------------------------------
+def file_key(path: str) -> str:
+    """比对“同一个文件”用的键：绝对路径、Windows 下忽略大小写。"""
+    return os.path.normcase(os.path.abspath(os.path.expanduser(path)))
+
+
 def human_size(num: float) -> str:
     num = float(num)
     for unit in ("B", "KB", "MB", "GB", "TB"):

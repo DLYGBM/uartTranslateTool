@@ -14,8 +14,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QPA_FONTDIR", r"C:\Windows\Fonts")
 os.environ["SERIALTRANSFER_CONFIG"] = str(BASE / ".tmp" / "ui_test_settings.ini")
 
-from PyQt6.QtCore import QMimeData, Qt, QUrl
-from PyQt6.QtGui import QPalette
+from PyQt6.QtCore import QMimeData, QPointF, Qt, QUrl
+from PyQt6.QtGui import QDropEvent, QPalette
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QMessageBox, QTabWidget
 
@@ -39,6 +39,7 @@ from serialtransfer.ui.dialogs import (
     ZmodemUploadDialog,
 )
 from serialtransfer.ui.main_window import MainWindow
+from serialtransfer.ui.quick_send import QuickSendDock
 from serialtransfer.ui.terminal import TerminalView
 from serialtransfer.ui.workers import TransferWorker
 from tests.tmpdir import make_temp_dir, remove_temp_dir
@@ -366,6 +367,92 @@ class TestUI(unittest.TestCase):
             finally:
                 window.upload_paths = saved_paths
                 window.unchecked_paths = saved_unchecked
+        finally:
+            remove_temp_dir(temp)
+
+    def test_quick_send_dock(self):
+        """面板能勾选、移除、清空，并把状态通过信号交出去。"""
+        temp = make_temp_dir()
+        try:
+            first = temp / "a.bin"
+            first.write_bytes(b"a" * 100)
+            second = temp / "b.bin"
+            second.write_bytes(b"b" * 200)
+            dock = QuickSendDock()
+            states: list[tuple[list, list]] = []
+            sends: list[list] = []
+            dock.state_changed.connect(lambda p, u: states.append((list(p), list(u))))
+            dock.send_requested.connect(lambda p: sends.append(list(p)))
+
+            dock.set_files([str(first), str(second)], [str(second)])
+            self.assertEqual(dock.paths, [str(first), str(second)])
+            self.assertEqual(dock.checked_paths(), [str(first)])
+            self.assertIn("已勾选 1 个", dock.total_label.text())
+            self.assertFalse(states, "加载列表不应误触状态变化")
+
+            dock.start_button.click()
+            self.assertEqual(sends[-1], [str(first)])
+
+            dock.list_widget.item(1).setCheckState(Qt.CheckState.Checked)
+            self.assertEqual(states[-1][1], [])
+            self.assertIn("共 2 个文件", dock.total_label.text())
+
+            dock.list_widget.setCurrentRow(0)
+            dock._remove_selected()
+            self.assertEqual(dock.paths, [str(second)])
+            self.assertEqual(states[-1][0], [str(second)])
+
+            dock._clear()
+            self.assertEqual(dock.paths, [])
+            self.assertEqual(states[-1][0], [])
+            self.assertFalse(dock.start_button.isEnabled())
+            self.assertIn("列表为空", dock.total_label.text())
+
+            # 把文件拖到面板上也能加入列表
+            mime = QMimeData()
+            mime.setUrls([QUrl.fromLocalFile(str(second))])
+            drop = QDropEvent(QPointF(10, 10), Qt.DropAction.CopyAction, mime,
+                              Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+            dock.dropEvent(drop)
+            self.assertEqual(dock.paths, [str(second)])
+            self.assertTrue(drop.isAccepted())
+            dock.close()
+        finally:
+            remove_temp_dir(temp)
+
+    def test_quick_send_dock_in_window(self):
+        """主窗口自带面板，改动会立刻落盘，并与上传列表共用同一份数据。"""
+        temp = make_temp_dir()
+        try:
+            first = temp / "a.bin"
+            first.write_bytes(b"a" * 10)
+            second = temp / "b.bin"
+            second.write_bytes(b"b" * 10)
+            window = self.window
+            saved_paths = window.upload_paths
+            saved_unchecked = window.unchecked_paths
+            try:
+                self.assertTrue(window.act_quick_send.isCheckable())
+                window._quick_state_changed([str(first), str(second)], [str(second)])
+                self.assertEqual(window.upload_paths, [str(first), str(second)])
+                self.assertEqual(window.unchecked_paths, [str(second)])
+                self.assertEqual(window._load_upload_list(), [str(first), str(second)])
+                self.assertEqual(window._load_unchecked(), [str(second)])
+                # 面板与对话框共用同一份列表
+                window.quick_dock.set_files(window.upload_paths, window.unchecked_paths)
+                self.assertEqual(window.quick_dock.checked_paths(), [str(first)])
+
+                window.quick_dock.setVisible(True)
+                window.act_quick_send.setChecked(True)
+                window.act_quick_send.trigger()
+                self.assertFalse(window.quick_dock.isVisible())
+                window.quick_dock.setVisible(True)
+                self.assertTrue(window.act_quick_send.isChecked())
+            finally:
+                window.upload_paths = saved_paths
+                window._remember_unchecked(saved_unchecked)
+                window.quick_dock.set_files(saved_paths, saved_unchecked)
+                window._save_settings()
         finally:
             remove_temp_dir(temp)
 
