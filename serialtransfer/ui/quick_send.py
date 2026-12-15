@@ -1,7 +1,7 @@
 """主窗口右侧常驻的“快速发送”面板。
 
-和“Zmodem 上传列表…”对话框共用同一份列表数据（路径 + 勾选），
-但常驻在终端旁边，选好文件点一下就发送，不用每次走菜单。
+支持在 ZMODEM 与 DPUART 之间切换，两种协议各自保存一份文件列表和勾选状态；
+面板与对应协议的“上传列表…”对话框共用数据，选好文件点一下就发送。
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from typing import Iterable, Optional
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
+    QComboBox,
     QDockWidget,
     QFileDialog,
     QGridLayout,
@@ -35,6 +36,8 @@ class QuickSendDock(QDockWidget):
     state_changed = pyqtSignal(list, list)
     #: “更多…”打开完整的上传列表对话框
     more_requested = pyqtSignal()
+    #: 切换到另一种协议（zmodem / dpuart），主窗口据此换入对应列表
+    protocol_changed = pyqtSignal(str)
 
     def __init__(self, parent=None) -> None:
         super().__init__("快速发送", parent)
@@ -57,6 +60,18 @@ class QuickSendDock(QDockWidget):
         layout = QVBoxLayout(body)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
+
+        top = QHBoxLayout()
+        top.addWidget(QLabel("协议"))
+        self.protocol_combo = QComboBox()
+        self.protocol_combo.addItem("ZMODEM", "zmodem")
+        self.protocol_combo.addItem("DPUART", "dpuart")
+        self.protocol_combo.setToolTip(
+            "选择快速发送使用的协议；ZMODEM 与 DPUART 各保存一份文件列表"
+        )
+        self.protocol_combo.currentIndexChanged.connect(self._on_protocol_changed)
+        top.addWidget(self.protocol_combo, 1)
+        layout.addLayout(top)
 
         self.list_widget = QListWidget()
         self.list_widget.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
@@ -103,16 +118,51 @@ class QuickSendDock(QDockWidget):
         self.start_button.setToolTip("立即发送勾选的文件（对端会自动接收）")
         self.start_button.setEnabled(False)
         self.start_button.clicked.connect(self._emit_send)
-        more_btn = QPushButton("更多…")
-        more_btn.setToolTip("打开完整的上传列表（可设置远端启动命令）")
-        more_btn.clicked.connect(self.more_requested.emit)
+        self.more_button = QPushButton("更多…")
+        self.more_button.setToolTip("打开完整的上传列表")
+        self.more_button.clicked.connect(self.more_requested.emit)
         bottom.addWidget(self.start_button, 1)
-        bottom.addWidget(more_btn)
+        bottom.addWidget(self.more_button)
         layout.addLayout(bottom)
 
         self.setWidget(body)
         self.list_widget.itemChanged.connect(self._on_item_changed)
+        self._update_protocol_hint()
         self._update_total()
+
+    # ------------------------------------------------------------------
+    # 协议
+    # ------------------------------------------------------------------
+    def current_protocol(self) -> str:
+        return str(self.protocol_combo.currentData() or "zmodem")
+
+    def set_protocol(self, protocol: str) -> None:
+        """程序初始化时选择协议，不触发 protocol_changed。"""
+        index = self.protocol_combo.findData(protocol)
+        if index < 0:
+            index = 0
+        self.protocol_combo.blockSignals(True)
+        self.protocol_combo.setCurrentIndex(index)
+        self.protocol_combo.blockSignals(False)
+        self._update_protocol_hint()
+
+    def _on_protocol_changed(self, _index: int = 0) -> None:
+        self._update_protocol_hint()
+        self.protocol_changed.emit(self.current_protocol())
+
+    def _update_protocol_hint(self) -> None:
+        if self.current_protocol() == "dpuart":
+            self.start_button.setToolTip(
+                "立即发送勾选的文件（对端需要先点“接收 DPUART…”）"
+            )
+            self.more_button.setToolTip(
+                "打开 DPUART 上传列表（管理多个文件与勾选）"
+            )
+        else:
+            self.start_button.setToolTip("立即发送勾选的文件（对端会自动接收）")
+            self.more_button.setToolTip(
+                "打开 ZMODEM 上传列表（可设置远端启动命令）"
+            )
 
     # ------------------------------------------------------------------
     # 数据

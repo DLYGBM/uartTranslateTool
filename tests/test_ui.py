@@ -27,13 +27,14 @@ from serialtransfer.core.common import (
     format_transfer_summary,
 )
 from serialtransfer.core.protocols.base import TransferSession
-from serialtransfer.core.protocols.dpuart import DpuartSender
+from serialtransfer.core.protocols.dpuart import DpuartReceiver, DpuartSender
 from serialtransfer.core.protocols.kermit import KermitReceiver
 from serialtransfer.core.protocols.ymodem import YmodemReceiver
 from serialtransfer.core.protocols.zmodem import ZmodemReceiver
 from serialtransfer.core.serial_transport import MAX_BAUDRATE, MIN_BAUDRATE, SerialConfig
 from serialtransfer.ui.dialogs import (
     AsciiSendDialog,
+    DpuartUploadDialog,
     OptionsDialog,
     ProtocolChooseDialog,
     SerialSettingsDialog,
@@ -69,6 +70,8 @@ class TestUI(unittest.TestCase):
         self.assertIn("发送 Ymodem…", texts)
         self.assertIn("发送 DPUART…", texts)
         self.assertIn("接收 DPUART…", texts)
+        self.assertIn("启动 DPUART 上传", texts)
+        self.assertIn("DPUART 上传列表", self.window.act_dpuart_upload_list.text())
         self.assertFalse(self.window.act_start_upload.isEnabled())
 
     def test_terminal_keys(self):
@@ -454,6 +457,165 @@ class TestUI(unittest.TestCase):
         finally:
             remove_temp_dir(temp)
 
+    def test_dpuart_upload_dialog_and_save(self):
+        """DPUART 有自己的上传列表和勾选状态，不覆盖 ZMODEM 列表。"""
+        temp = make_temp_dir()
+        try:
+            first = temp / "d1.bin"
+            first.write_bytes(b"x" * 100)
+            second = temp / "d2.bin"
+            second.write_bytes(b"y" * 200)
+            dialog = DpuartUploadDialog(
+                [str(first), str(second)], unchecked=[str(second)]
+            )
+            self.assertEqual(dialog.protocol, "dpuart")
+            self.assertEqual(dialog.windowTitle(), "DPUART 上传列表")
+            self.assertEqual(dialog.checked_paths(), [str(first)])
+
+            window = self.window
+            saved = (
+                list(window.upload_paths),
+                list(window.unchecked_paths),
+                list(window.dpuart_upload_paths),
+                list(window.dpuart_unchecked_paths),
+            )
+            try:
+                dialog._start()
+                self.assertTrue(dialog.start_transfer)
+                self.assertTrue(window._save_upload_dialog(dialog))
+                self.assertEqual(window.dpuart_upload_paths, [str(first), str(second)])
+                self.assertEqual(window.dpuart_unchecked_paths, [str(second)])
+                self.assertEqual(window.upload_paths, saved[0])
+                self.assertEqual(window.unchecked_paths, saved[1])
+                self.assertEqual(
+                    window._load_upload_list("dpuart"), [str(first), str(second)]
+                )
+                self.assertEqual(window._load_unchecked("dpuart"), [str(second)])
+            finally:
+                (window.upload_paths, window.unchecked_paths,
+                 window.dpuart_upload_paths, window.dpuart_unchecked_paths) = saved
+                window._save_settings()
+        finally:
+            remove_temp_dir(temp)
+
+    def test_quick_send_switches_protocol_lists(self):
+        """快速发送面板切换协议时，换入该协议自己的列表与勾选状态。"""
+        temp = make_temp_dir()
+        window = self.window
+        saved = (
+            window.quick_protocol,
+            list(window.upload_paths),
+            list(window.unchecked_paths),
+            list(window.dpuart_upload_paths),
+            list(window.dpuart_unchecked_paths),
+        )
+        try:
+            zfile = temp / "z.bin"
+            zfile.write_bytes(b"z")
+            dfile = temp / "d.bin"
+            dfile.write_bytes(b"d")
+            dskip = temp / "dskip.bin"
+            dskip.write_bytes(b"s")
+            d2 = temp / "d2.bin"
+            d2.write_bytes(b"dd")
+            window.upload_paths = [str(zfile)]
+            window.unchecked_paths = []
+            window.dpuart_upload_paths = [str(dfile), str(dskip)]
+            window.dpuart_unchecked_paths = [str(dskip)]
+            window.quick_protocol = "zmodem"
+            window.quick_dock.set_protocol("zmodem")
+            window.quick_dock.set_files(window.upload_paths, window.unchecked_paths)
+
+            index = window.quick_dock.protocol_combo.findData("dpuart")
+            window.quick_dock.protocol_combo.setCurrentIndex(index)
+            self.app.processEvents()
+            self.assertEqual(window.quick_protocol, "dpuart")
+            self.assertEqual(window.quick_dock.current_protocol(), "dpuart")
+            self.assertEqual(window.quick_dock.paths, [str(dfile), str(dskip)])
+            self.assertEqual(window.quick_dock.unchecked_paths(), [str(dskip)])
+
+            # 在 DPUART 列表里追加文件只影响 DPUART 状态
+            window.quick_dock._append_many([str(d2)])
+            self.assertEqual(
+                window.dpuart_upload_paths, [str(dfile), str(dskip), str(d2)]
+            )
+            self.assertEqual(window.upload_paths, [str(zfile)])
+            self.assertEqual(
+                window._load_upload_list("dpuart"),
+                [str(dfile), str(dskip), str(d2)],
+            )
+
+            index = window.quick_dock.protocol_combo.findData("zmodem")
+            window.quick_dock.protocol_combo.setCurrentIndex(index)
+            self.app.processEvents()
+            self.assertEqual(window.quick_protocol, "zmodem")
+            self.assertEqual(window.quick_dock.paths, [str(zfile)])
+            self.assertEqual(window.quick_dock.unchecked_paths(), [])
+        finally:
+            window.quick_protocol = saved[0]
+            window.upload_paths = saved[1]
+            window.unchecked_paths = saved[2]
+            window.dpuart_upload_paths = saved[3]
+            window.dpuart_unchecked_paths = saved[4]
+            window.quick_dock.set_protocol(saved[0])
+            paths, unchecked = window._upload_fields(saved[0])
+            window.quick_dock.set_files(paths, unchecked)
+            window._save_settings()
+            remove_temp_dir(temp)
+
+    def test_quick_send_dispatches_selected_protocol(self):
+        temp = make_temp_dir()
+        window = self.window
+        saved = (
+            window.quick_protocol,
+            list(window.upload_paths),
+            list(window.unchecked_paths),
+            list(window.dpuart_upload_paths),
+            list(window.dpuart_unchecked_paths),
+        )
+        names = ("_require_connection", "_start_dpuart", "_start_zmodem_send")
+        originals = {name: getattr(window, name) for name in names}
+        try:
+            zfile = temp / "z.bin"
+            zfile.write_bytes(b"z")
+            dfile = temp / "d.bin"
+            dfile.write_bytes(b"d")
+            window.upload_paths = [str(zfile)]
+            window.unchecked_paths = []
+            window.dpuart_upload_paths = [str(dfile)]
+            window.dpuart_unchecked_paths = []
+            calls = []
+            window._require_connection = lambda: True
+            window._start_dpuart = lambda paths: calls.append(("dpuart", list(paths)))
+            window._start_zmodem_send = lambda paths, command: calls.append(
+                ("zmodem", list(paths))
+            )
+
+            window.quick_dock.set_protocol("dpuart")
+            window.quick_protocol = "dpuart"
+            window.quick_dock.set_files(window.dpuart_upload_paths[:], [])
+            window._quick_send([str(dfile)])
+            self.assertEqual(calls[-1], ("dpuart", [str(dfile)]))
+
+            window.quick_dock.set_protocol("zmodem")
+            window.quick_protocol = "zmodem"
+            window.quick_dock.set_files(window.upload_paths[:], [])
+            window._quick_send([str(zfile)])
+            self.assertEqual(calls[-1], ("zmodem", [str(zfile)]))
+        finally:
+            for name, func in originals.items():
+                setattr(window, name, func)
+            window.quick_protocol = saved[0]
+            window.upload_paths = saved[1]
+            window.unchecked_paths = saved[2]
+            window.dpuart_upload_paths = saved[3]
+            window.dpuart_unchecked_paths = saved[4]
+            window.quick_dock.set_protocol(saved[0])
+            paths, unchecked = window._upload_fields(saved[0])
+            window.quick_dock.set_files(paths, unchecked)
+            window._save_settings()
+            remove_temp_dir(temp)
+
     def test_upload_dialog_start_flag(self):
         """点“开始上传”才置 start_transfer，取消则两者都不生效。"""
         temp = make_temp_dir()
@@ -638,7 +800,7 @@ class TestUI(unittest.TestCase):
             self.assertEqual(self.window._receive_dir(), os.path.normpath(str(target)))
             self.assertTrue(target.is_dir())
 
-            for cls in (KermitReceiver, YmodemReceiver, ZmodemReceiver):
+            for cls in (KermitReceiver, YmodemReceiver, ZmodemReceiver, DpuartReceiver):
                 self.assertTrue(cls.destination_mutable, cls.__name__)
 
             first = temp / "first"
@@ -667,7 +829,7 @@ class TestUI(unittest.TestCase):
             model = multi.protocol_combo.model()
             xmodem_row = multi.protocol_combo.findData("xmodem")
             self.assertFalse(model.item(xmodem_row).isEnabled())
-            self.assertFalse(model.item(multi.protocol_combo.findData("dpuart")).isEnabled())
+            self.assertTrue(model.item(multi.protocol_combo.findData("dpuart")).isEnabled())
             self.assertTrue(model.item(multi.protocol_combo.findData("ymodem")).isEnabled())
             self.assertEqual(multi.file_list.count(), 2)
 
@@ -762,7 +924,7 @@ class TestUI(unittest.TestCase):
                              ["_start_ymodem", "_start_xmodem", "_start_binary",
                               "_start_dpuart"])
             self.assertEqual(calls[1][1], (str(first),))
-            self.assertEqual(calls[3][1], (str(first),))
+            self.assertEqual(calls[3][1], ([str(first), str(second)],))
         finally:
             for name, func in originals.items():
                 setattr(self.window, name, func)

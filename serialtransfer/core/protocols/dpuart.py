@@ -2,7 +2,7 @@
 
 设计目标
 --------
-1. 两端都运行本软件时，单文件传输不依赖 ZMODEM 的时序；
+1. 两端都运行本软件时，文件传输不依赖 ZMODEM 的时序；
 2. 每个数据包带 CRC32，接收方校验失败回复 NAK，发送方自动重发；
 3. 包大小可配置；
 4. 发送方可以发送 PAUSE 帧，接收方确认后双方进入暂停态。暂停态下发送方
@@ -235,7 +235,10 @@ def _error_text(frame: Frame) -> str:
 
 
 class DpuartSender(TransferSession):
-    """DPUART 发送单个文件；支持暂停后断开串口、重新连接后继续。"""
+    """DPUART 发送一个或多个文件；支持暂停后断开串口、重新连接后继续。
+
+    ``path`` 保持单文件兼容；传 ``paths`` 可按列表顺序在同一个会话里连续上传。
+    """
 
     name = "DPUART 发送"
     supports_pause = True
@@ -243,18 +246,23 @@ class DpuartSender(TransferSession):
     def __init__(
         self,
         stream: ByteStream,
-        path: str,
+        path: Optional[str] = None,
         packet_size: int = DEFAULT_PACKET_SIZE,
         start_timeout: float = 600.0,
         ack_timeout: float = 5.0,
         progress: Optional[ProgressCallback] = None,
         cancel: Optional[threading.Event] = None,
         session_id: Optional[int] = None,
+        paths: Optional[list[str]] = None,
     ) -> None:
         super().__init__(stream, progress, cancel)
-        if not os.path.isfile(path):
-            raise TransferError(f"文件不存在：{path}")
-        self.path = path
+        selected = list(paths) if paths is not None else ([path] if path else [])
+        self.paths = [p for p in selected if os.path.isfile(p)]
+        if not self.paths:
+            if path and paths is None:
+                raise TransferError(f"文件不存在：{path}")
+            raise TransferError("没有可发送的文件")
+        self.path = self.paths[0]
         self.packet_size = max(MIN_PACKET_SIZE, min(MAX_PACKET_SIZE, int(packet_size)))
         self.start_timeout = max(0.5, float(start_timeout))
         self.ack_timeout = max(0.5, float(ack_timeout))
@@ -323,39 +331,55 @@ class DpuartSender(TransferSession):
     # ------------------------------------------------------------------
     def run(self) -> TransferResult:
         try:
-            size = os.path.getsize(self.path)
+            sizes = [os.path.getsize(path) for path in self.paths]
         except OSError as exc:
             raise TransferError(f"无法读取文件：{exc}") from exc
+        total = sum(sizes)
+        count = len(self.paths)
         try:
-            digest = _sha256_file(self.path)
-        except OSError as exc:
-            raise TransferError(f"无法读取文件：{exc}") from exc
-        reporter = ProgressReporter(self.progress, size, os.path.basename(self.path))
-        try:
-            reporter.update(0, "等待 DPUART 接收方…", force=True)
-            self._start_handshake(reporter, size, digest)
-            offset = 0
-            with open(self.path, "rb") as fh:
-                while True:
-                    while offset < size:
-                        self._check_cancel()
-                        if self.paused:
-                            offset = self._pause_and_resume(reporter, offset, size)
-                            continue
-                        offset = self._send_until_acknowledged(
-                            fh, reporter, offset, size
-                        )
-                    resume_offset = self._finish_file(reporter, size)
-                    if resume_offset is None:
-                        break
-                    offset = resume_offset
-            reporter.update(size, "完成", force=True)
+            for index, (path, size) in enumerate(zip(self.paths, sizes), start=1):
+                self._check_cancel()
+                try:
+                    digest = _sha256_file(path)
+                except OSError as exc:
+                    raise TransferError(f"无法读取文件：{exc}") from exc
+                reporter = ProgressReporter(
+                    self.progress, size, os.path.basename(path),
+                    index=index, count=count,
+                )
+                reporter.update(
+                    0,
+                    "等待 DPUART 接收方…" if index == 1 else f"准备发送第 {index} 个文件…",
+                    force=True,
+                )
+                self._start_handshake(path, size, digest)
+                offset = 0
+                try:
+                    with open(path, "rb") as fh:
+                        while True:
+                            while offset < size:
+                                self._check_cancel()
+                                if self.paused:
+                                    offset = self._pause_and_resume(reporter, offset, size)
+                                    continue
+                                offset = self._send_until_acknowledged(
+                                    fh, reporter, offset, size
+                                )
+                            resume_offset = self._finish_file(
+                                reporter, size, more=(index < count)
+                            )
+                            if resume_offset is None:
+                                break
+                            offset = resume_offset
+                except OSError as exc:
+                    raise TransferError(f"无法读取文件：{exc}") from exc
+                reporter.update(size, "完成", force=True)
             self.disconnect_safe = False
             self._notify_pause_ready(False)
             return TransferResult(
-                [self.path],
-                size,
-                f"DPUART 发送完成：1 个文件，{human_size(size)}",
+                list(self.paths),
+                total,
+                f"DPUART 发送完成：{count} 个文件，{human_size(total)}",
                 frame_errors=self.frame_errors,
             )
         except TransferCancelled:
@@ -373,9 +397,9 @@ class DpuartSender(TransferSession):
     # 握手
     # ------------------------------------------------------------------
     def _start_handshake(
-        self, reporter: ProgressReporter, size: int, digest: str
+        self, path: str, size: int, digest: str
     ) -> None:
-        payload = _start_payload(self.path, digest)
+        payload = _start_payload(path, digest)
         deadline = time.monotonic() + self.start_timeout
         next_send = 0.0
         while time.monotonic() < deadline:
@@ -545,10 +569,13 @@ class DpuartSender(TransferSession):
     # ------------------------------------------------------------------
     # 文件结束
     # ------------------------------------------------------------------
-    def _finish_file(self, reporter: ProgressReporter, size: int) -> Optional[int]:
+    def _finish_file(
+        self, reporter: ProgressReporter, size: int, more: bool = False
+    ) -> Optional[int]:
         for _attempt in range(1, MAX_RETRIES + 1):
             self._check_cancel()
-            self._write_frame(F_END, value=size)
+            # seq=1 表示后面还有文件；seq=0 表示这是最后一个（兼容旧单文件接收端）
+            self._write_frame(F_END, seq=1 if more else 0, value=size)
             deadline = time.monotonic() + self.ack_timeout
             while True:
                 remaining = deadline - time.monotonic()
@@ -578,9 +605,10 @@ class DpuartSender(TransferSession):
 
 
 class DpuartReceiver(TransferSession):
-    """DPUART 接收单个文件，可被发送方的 PAUSE 帧暂停，断开重连后继续。"""
+    """DPUART 接收一个或多个文件，可被发送方的 PAUSE 帧暂停，断开重连后继续。"""
 
     name = "DPUART 接收"
+    destination_mutable = True
 
     def __init__(
         self,
@@ -632,24 +660,52 @@ class DpuartReceiver(TransferSession):
             except OSError:
                 pass
 
+    def _open_file(self, frame: Frame, reporter: ProgressReporter, index: int):
+        """处理 START 元数据并创建临时文件；失败时回 ERROR 并返回 None。"""
+        try:
+            name, digest = _parse_start_payload(frame.payload)
+        except ValueError as exc:
+            self._send_error(frame.session, str(exc))
+            return None
+        name = safe_filename(name)
+        final_path = os.path.join(self.directory, name)
+        if os.path.exists(final_path) and not self.overwrite:
+            final_path = unique_path(self.directory, name)
+        tmp_path = final_path + ".part"
+        try:
+            file_handle = open(tmp_path, "wb")
+        except OSError as exc:
+            self._send_error(frame.session, f"无法创建文件：{exc}")
+            return None
+        size = int(frame.value)
+        reporter.filename = os.path.basename(final_path)
+        reporter.total = size
+        reporter.index = index
+        reporter.count = 1
+        reporter.update(0, "接收中", force=True)
+        return final_path, tmp_path, file_handle, size, digest
+
     def run(self) -> TransferResult:
         os.makedirs(self.directory, exist_ok=True)
         reporter = ProgressReporter(self.progress, 0, "")
         reporter.update(0, "等待 DPUART 发送方…", force=True)
         session: Optional[int] = None
-        file_handle = None
-        tmp_path: Optional[str] = None
+        phase = "idle"  # idle / receiving / paused / between
         final_path: Optional[str] = None
+        tmp_path: Optional[str] = None
+        file_handle = None
         expected_size = 0
         expected_digest = ""
         hasher = None
         received = 0
-        paused = False
+        last_completed_size = 0
+        saved_files: list[str] = []
+        total_bytes = 0
         start_wait = time.monotonic()
         try:
             while True:
                 self._check_cancel()
-                if session is None:
+                if phase == "idle":
                     if self.start_timeout and time.monotonic() - start_wait > self.start_timeout:
                         raise TransferTimeout(
                             "等待 DPUART 发送方超时。\n"
@@ -659,43 +715,48 @@ class DpuartReceiver(TransferSession):
                         frame = self._io.read_frame(0.2)
                     except DpuartFrameError:
                         continue
-                    if frame is None:
+                    if frame is None or frame.ftype != F_START:
                         continue
-                    if frame.ftype in (F_ERROR, F_CANCEL):
+                    opened = self._open_file(frame, reporter, 1)
+                    if opened is None:
                         continue
-                    if frame.ftype != F_START:
-                        continue
-                    try:
-                        name, digest = _parse_start_payload(frame.payload)
-                    except ValueError as exc:
-                        self._send_error(frame.session, str(exc))
-                        continue
-                    name = safe_filename(name)
-                    final_path = os.path.join(self.directory, name)
-                    if os.path.exists(final_path) and not self.overwrite:
-                        final_path = unique_path(self.directory, name)
-                    tmp_path = final_path + ".part"
-                    try:
-                        file_handle = open(tmp_path, "wb")
-                    except OSError as exc:
-                        self._send_error(frame.session, f"无法创建文件：{exc}")
-                        final_path = None
-                        tmp_path = None
-                        continue
+                    (final_path, tmp_path, file_handle,
+                     expected_size, expected_digest) = opened
                     session = frame.session
-                    expected_size = int(frame.value)
-                    expected_digest = digest
                     hasher = hashlib.sha256()
                     received = 0
-                    reporter.filename = os.path.basename(final_path)
-                    reporter.total = expected_size
-                    reporter.index = 1
-                    reporter.count = 1
-                    reporter.update(0, "接收中", force=True)
+                    phase = "receiving"
                     self._send(session, F_START_ACK)
                     continue
 
-                if paused:
+                if phase == "between":
+                    try:
+                        frame = self._io.read_frame(0.2)
+                    except DpuartFrameError:
+                        self.frame_errors += 1
+                        continue
+                    if frame is None or frame.session != session:
+                        continue
+                    if frame.ftype == F_START:
+                        opened = self._open_file(frame, reporter, len(saved_files) + 1)
+                        if opened is None:
+                            continue
+                        (final_path, tmp_path, file_handle,
+                         expected_size, expected_digest) = opened
+                        hasher = hashlib.sha256()
+                        received = 0
+                        phase = "receiving"
+                        self._send(session, F_START_ACK)
+                    elif frame.ftype == F_END:
+                        # 上一文件的 DONE 丢失时发送方会重发 END，重新确认
+                        self._send(session, F_DONE, value=last_completed_size)
+                    elif frame.ftype == F_CANCEL:
+                        raise TransferCancelled("发送方取消了传输")
+                    elif frame.ftype == F_ERROR:
+                        raise TransferError(_error_text(frame))
+                    continue
+
+                if phase == "paused":
                     try:
                         frame = self._io.read_frame(0.2)
                     except DpuartFrameError:
@@ -705,7 +766,7 @@ class DpuartReceiver(TransferSession):
                         continue
                     if frame.ftype == F_RESUME:
                         self._send(session, F_RESUME_ACK, value=received)
-                        paused = False
+                        phase = "receiving"
                         self.disconnect_safe = False
                         self._notify_pause_ready(False)
                         reporter.update(received, "继续接收…", force=True)
@@ -717,7 +778,7 @@ class DpuartReceiver(TransferSession):
                         raise TransferError(_error_text(frame))
                     continue
 
-                # 正常接收数据
+                # phase == "receiving"：正常接收当前文件的数据
                 try:
                     frame = self._io.read_frame(0.2)
                 except DpuartFrameError:
@@ -756,7 +817,7 @@ class DpuartReceiver(TransferSession):
                         self._send_error(session, f"写入文件失败：{exc}")
                         raise TransferError(f"写入文件失败：{exc}") from exc
                     self._send(session, F_PAUSE_ACK, value=received)
-                    paused = True
+                    phase = "paused"
                     self.disconnect_safe = True
                     self._notify_pause_ready(True)
                     reporter.update(received, "已暂停（等待发送方继续）", force=True)
@@ -782,16 +843,29 @@ class DpuartReceiver(TransferSession):
                         self._send_error(session, f"保存文件失败：{exc}")
                         raise TransferError(f"保存文件失败：{exc}") from exc
                     self._send(session, F_DONE, value=expected_size)
-                    tmp_path = None
+                    last_completed_size = expected_size
+                    saved_files.append(final_path)
+                    total_bytes += received
                     reporter.update(received, "完成", force=True)
                     self.disconnect_safe = False
                     self._notify_pause_ready(False)
-                    return TransferResult(
-                        [final_path],
-                        received,
-                        f"DPUART 接收完成：1 个文件，{human_size(received)}",
-                        frame_errors=self.frame_errors,
-                    )
+                    more = bool(frame.seq)
+                    # 清理当前文件状态，准备接收下一个文件
+                    final_path = None
+                    tmp_path = None
+                    hasher = None
+                    expected_size = 0
+                    expected_digest = ""
+                    received = 0
+                    if not more:
+                        return TransferResult(
+                            saved_files,
+                            total_bytes,
+                            f"DPUART 接收完成：{len(saved_files)} 个文件，"
+                            f"{human_size(total_bytes)}",
+                            frame_errors=self.frame_errors,
+                        )
+                    phase = "between"
                 elif frame.ftype == F_CANCEL:
                     raise TransferCancelled("发送方取消了传输")
                 elif frame.ftype == F_ERROR:

@@ -361,15 +361,42 @@ class TestDpuartTransfer(unittest.TestCase):
         self.assertFalse((self.out / "bad.bin").exists())
         self.assertFalse((self.out / "bad.bin.part").exists())
 
+    def test_batch_transfer(self):
+        files = []
+        for i, size in enumerate((0, 1, 17_000, 5_000, 33_333)):
+            path = self.dir / f"batch_{i}.bin"
+            path.write_bytes(os.urandom(size))
+            files.append(path)
+        out = self.dir / "batch_out"
+        out.mkdir()
+        rx, tx = run_pair(
+            lambda s: DpuartReceiver(s, str(out), start_timeout=5),
+            lambda s: DpuartSender(
+                s, paths=[str(p) for p in files], packet_size=1024,
+                start_timeout=5, ack_timeout=2, session_id=0xB47C,
+            ),
+            timeout=60,
+        )
+        self.assertEqual(len(rx.files), len(files))
+        self.assertEqual(len(tx.files), len(files))
+        self.assertEqual(rx.bytes_transferred, sum(p.stat().st_size for p in files))
+        self.assertEqual(tx.bytes_transferred, sum(p.stat().st_size for p in files))
+        for path in files:
+            self.assertEqual((out / path.name).read_bytes(), path.read_bytes())
+        self.assertEqual(rx.frame_errors, 0)
+        self.assertEqual(tx.frame_errors, 0)
+
     def test_pause_disconnect_resume(self):
         source = self.dir / "pause.bin"
         source.write_bytes(b"A" * 200_000)
+        second = self.dir / "pause2.bin"
+        second.write_bytes(b"B" * 60_000)
         out = self.dir / "paused_out"
         out.mkdir()
         pipe = MemoryPipe()
         sender_stream = PauseTriggerStream(pipe.b, None)
         sender = DpuartSender(
-            sender_stream, str(source), packet_size=512,
+            sender_stream, paths=[str(source), str(second)], packet_size=512,
             start_timeout=5, ack_timeout=2, session_id=0xCAFE,
         )
         # 第一个数据帧发出后请求暂停；该回调在发送线程里触发
@@ -396,6 +423,9 @@ class TestDpuartTransfer(unittest.TestCase):
         receiver_stream.set_open(True)
         rx, tx = pair.join()
         self.assertEqual((out / source.name).read_bytes(), source.read_bytes())
+        self.assertEqual((out / second.name).read_bytes(), second.read_bytes())
+        self.assertEqual(len(rx.files), 2)
+        self.assertEqual(len(tx.files), 2)
         self.assertIn(F_PAUSE, sender_stream.seen_types)
         self.assertIn(F_PAUSE_ACK, receiver_stream.seen_types)
         self.assertIn(F_RESUME, sender_stream.seen_types)

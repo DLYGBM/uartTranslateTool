@@ -473,10 +473,15 @@ def _file_key(path: str) -> str:
 
 
 class ZmodemUploadDialog(QDialog):
+    """ZMODEM / DPUART 共用的上传列表对话框。"""
+
     def __init__(self, paths: list[str], remote_command: str, parent=None,
-                 unchecked: Optional[Iterable[str]] = None) -> None:
+                 unchecked: Optional[Iterable[str]] = None,
+                 protocol: str = "zmodem") -> None:
         super().__init__(parent)
-        self.setWindowTitle("ZMODEM 上传列表")
+        self.protocol = protocol if protocol in ("zmodem", "dpuart") else "zmodem"
+        self.display_name = "DPUART" if self.protocol == "dpuart" else "ZMODEM"
+        self.setWindowTitle(f"{self.display_name} 上传列表")
         self.setMinimumSize(660, 460)
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
         self.setAcceptDrops(True)
@@ -523,21 +528,31 @@ class ZmodemUploadDialog(QDialog):
         self.total_label.setObjectName("muted")
         layout.addWidget(self.total_label)
 
-        hint = QLabel(
-            "勾选要上传的文件，点击“开始上传”后本机立即发起 ZMODEM，只发送勾选的文件。"
-            "只想保存列表和勾选（不发送）就点“确定”；点“取消”则本次改动全部作废。"
-            "两端都运行本软件时，对端会自动接收，不需要在对端输入 rz；"
-            "若对端是 Linux shell，可在下方填写 rz -y。"
-        )
+        if self.protocol == "dpuart":
+            hint_text = (
+                "勾选要上传的文件，点击“开始上传”后本机立即发起 DPUART，按列表顺序"
+                "逐个发送勾选的文件。只想保存列表和勾选（不发送）就点“确定”；"
+                "点“取消”则本次改动全部作废。接收端需要先点“接收 DPUART…”，"
+                "发送包大小在“工具 → 选项 → DPUART”设置。"
+            )
+        else:
+            hint_text = (
+                "勾选要上传的文件，点击“开始上传”后本机立即发起 ZMODEM，只发送勾选的文件。"
+                "只想保存列表和勾选（不发送）就点“确定”；点“取消”则本次改动全部作废。"
+                "两端都运行本软件时，对端会自动接收，不需要在对端输入 rz；"
+                "若对端是 Linux shell，可在下方填写 rz -y。"
+            )
+        hint = QLabel(hint_text)
         hint.setWordWrap(True)
         hint.setObjectName("hint")
         layout.addWidget(hint)
 
-        form = QFormLayout()
         self.command_edit = QLineEdit(remote_command)
         self.command_edit.setPlaceholderText("可选，例如：rz -y  （对端是本软件时留空）")
-        form.addRow("远端启动命令", self.command_edit)
-        layout.addLayout(form)
+        if self.protocol == "zmodem":
+            form = QFormLayout()
+            form.addRow("远端启动命令", self.command_edit)
+            layout.addLayout(form)
 
         bottom = QHBoxLayout()
         bottom.addStretch(1)
@@ -680,14 +695,17 @@ class ZmodemUploadDialog(QDialog):
     def _start(self) -> None:
         checked = self.checked_paths()
         if not self.paths:
-            QMessageBox.warning(self, "ZMODEM 上传", "请先添加要上传的文件。")
+            QMessageBox.warning(self, f"{self.display_name} 上传", "请先添加要上传的文件。")
             return
         if not checked:
-            QMessageBox.warning(self, "ZMODEM 上传", "请至少勾选一个要上传的文件。")
+            QMessageBox.warning(self, f"{self.display_name} 上传", "请至少勾选一个要上传的文件。")
             return
         missing = [p for p in checked if not os.path.isfile(p)]
         if missing:
-            QMessageBox.warning(self, "ZMODEM 上传", "以下文件不存在：\n" + "\n".join(missing))
+            QMessageBox.warning(
+                self, f"{self.display_name} 上传",
+                "以下文件不存在：\n" + "\n".join(missing),
+            )
             return
         self.selected = checked
         self.start_transfer = True
@@ -704,6 +722,14 @@ class ZmodemUploadDialog(QDialog):
                 self._append(url.toLocalFile())
         self._update_total()
         event.acceptProposedAction()
+
+
+class DpuartUploadDialog(ZmodemUploadDialog):
+    """DPUART 上传列表（与 ZMODEM 列表共用实现，但不显示远端命令）。"""
+
+    def __init__(self, paths: list[str], parent=None,
+                 unchecked: Optional[Iterable[str]] = None) -> None:
+        super().__init__(paths, "", parent, unchecked=unchecked, protocol="dpuart")
 
 
 class AsciiSendDialog(QDialog):
@@ -893,7 +919,7 @@ PROTOCOL_CHOICES: tuple[tuple[str, str, str], ...] = (
     ("zmodem", "ZMODEM 上传（推荐）",
      "速度快、支持多文件；对端是本软件时自动接收，对端是 Linux shell 时自动发送远端命令。"),
     ("dpuart", "DPUART 上传",
-     "自定义协议、单文件；带 CRC32/SHA-256 校验，可设包大小，暂停后可断开串口再继续。"),
+     "自定义协议；支持多文件队列，带 CRC32/SHA-256 校验，可设包大小，暂停后可断开串口再继续。"),
     ("ymodem", "YMODEM 上传",
      "支持多文件并携带文件名；需要对方先点“接收 Ymodem”。"),
     ("xmodem", "XMODEM 上传",
@@ -907,7 +933,7 @@ PROTOCOL_CHOICES: tuple[tuple[str, str, str], ...] = (
 )
 
 #: 只支持单个文件的协议
-SINGLE_FILE_PROTOCOLS = ("xmodem", "ascii", "binary", "dpuart")
+SINGLE_FILE_PROTOCOLS = ("xmodem", "ascii", "binary")
 
 
 class ProtocolChooseDialog(QDialog):
@@ -1124,7 +1150,7 @@ class OptionsDialog(QDialog):
             "DPUART 每个数据包带 CRC32，整个文件再校验 SHA-256；校验出错会 NAK 并自动重发。\n"
             "发送时点“暂停”，接收方确认后可以断开串口；重新连接后点进度窗口的“继续”，"
             "程序会发送继续帧从断点接着传。\n"
-            "单次传一个文件；包大小只在发送端生效，接收端自动适应。"
+            "发送端可以一次勾选多个文件，按列表顺序逐个发送；包大小只在发送端生效，接收端自动适应。"
         )
         self.dpuart_hint.setWordWrap(True)
         self.dpuart_hint.setObjectName("hint")
@@ -1200,17 +1226,19 @@ class HelpDialog(QDialog):
             <p>如果对端是 Linux shell：在“ZMODEM 上传列表”的“远端启动命令”中填 <code>rz -y</code>，
             程序会先自动发送该命令再开始。</p>
             <h3>DPUART（可暂停、断线续传）</h3>
-            <p>接收端先点“传输 → 接收 DPUART…”，发送端再点“传输 → 发送 DPUART…”。
-            DPUART 是本软件的自定义单文件协议：每个数据包带 CRC32，整文件再校验 SHA-256，
-            校验失败会自动重发。发送包大小在“工具 → 选项 → DPUART”设置，可选 128 字节到 16 KB。</p>
+            <p>接收端先点“传输 → 接收 DPUART…”，发送端再点“传输 → 发送 DPUART…”或打开
+            “DPUART 上传列表…”。DPUART 是本软件的自定义协议：每个数据包带 CRC32，整文件再校验
+            SHA-256，校验失败会自动重发。发送包大小在“工具 → 选项 → DPUART”设置，可选 128 字节到
+            16 KB。发送列表支持多文件，接收端只需启动一次接收，发送端会按列表顺序逐个发送。</p>
             <p>暂停：在发送端进度窗口点“暂停”，等接收方确认后状态会提示可以断开串口；
             这时关闭串口或拔掉 USB 线都不会中断传输。重新连接串口后点“继续”，程序会发送
             继续帧，接收方回确认帧，然后从已确认的位置接着传。接收端不需要点“继续”。
-            两端程序都必须保持打开；只传一个文件；暂停握手尚未完成时断开仍会取消传输。</p>
+            两端程序都必须保持打开；暂停握手尚未完成时断开仍会取消传输。</p>
             <h3>快速发送面板</h3>
-            <p>窗口右侧的“快速发送”是常驻的上传列表：添加或拖入文件、勾选后点“开始上传”即可，
-            不需要每次走“传输”菜单。面板和“Zmodem 上传列表…”共用同一份列表与勾选状态，
-            改动会立即保存。点“更多…”打开完整列表（可填远端启动命令）。
+            <p>窗口右侧的“快速发送”是常驻的上传列表：顶部可切换 ZMODEM / DPUART，两种协议各自保存
+            一份列表与勾选状态；添加或拖入文件、勾选后点“开始上传”即可，不需要每次走“传输”菜单。
+            面板和对应协议的“上传列表…”对话框共用同一份数据，改动会立即保存。ZMODEM 的“更多…”
+            可设置远端启动命令，DPUART 的“更多…”管理自己的上传列表。
             面板可用“窗口 → 显示快速发送面板”（Ctrl+Shift+L）显示或隐藏，右上角 × 也能关掉。</p>
             <h3>暂停 / 继续</h3>
             <p>发送（上传）时进度窗口里有“暂停”按钮，点一下变成“继续”。暂停会在当前

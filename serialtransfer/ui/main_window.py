@@ -48,6 +48,7 @@ from ..core.serial_transport import (
 )
 from .dialogs import (
     AsciiSendDialog,
+    DpuartUploadDialog,
     HelpDialog,
     OptionsDialog,
     ProtocolChooseDialog,
@@ -81,8 +82,14 @@ class MainWindow(QMainWindow):
         self.settings = self._create_settings()
         self.options = self._load_options()
         self.serial_config = self._load_serial_config()
-        self.upload_paths: list[str] = self._load_upload_list()
-        self.unchecked_paths: list[str] = self._load_unchecked()
+        self.upload_paths: list[str] = self._load_upload_list("zmodem")
+        self.unchecked_paths: list[str] = self._load_unchecked("zmodem")
+        self.dpuart_upload_paths: list[str] = self._load_upload_list("dpuart")
+        self.dpuart_unchecked_paths: list[str] = self._load_unchecked("dpuart")
+        self.quick_protocol = "zmodem"
+        saved_protocol = str(self.settings.value("window/quick_protocol", "zmodem") or "zmodem")
+        if saved_protocol in ("zmodem", "dpuart"):
+            self.quick_protocol = saved_protocol
         self.transport = SerialTransport()
         self.worker: Optional[TransferWorker] = None
         self.transfer_dialog: Optional[TransferDialog] = None
@@ -161,8 +168,8 @@ class MainWindow(QMainWindow):
             rts=self.settings.value("serial/rts", True, type=bool),
         )
 
-    def _load_upload_list(self) -> list[str]:
-        value = self.settings.value("zmodem/upload_list", [])
+    def _load_upload_list(self, protocol: str = "zmodem") -> list[str]:
+        value = self.settings.value(f"{protocol}/upload_list", [])
         if isinstance(value, str):
             value = [value] if value else []
         result = []
@@ -171,9 +178,9 @@ class MainWindow(QMainWindow):
                 result.append(str(item))
         return result
 
-    def _load_unchecked(self) -> list[str]:
+    def _load_unchecked(self, protocol: str = "zmodem") -> list[str]:
         """读取上次取消勾选的文件，下次打开上传列表时还原。"""
-        value = self.settings.value("zmodem/unchecked", [])
+        value = self.settings.value(f"{protocol}/unchecked", [])
         if isinstance(value, str):
             value = [value] if value else []
         result = []
@@ -185,9 +192,18 @@ class MainWindow(QMainWindow):
                 result.append(path)
         return result
 
-    def _remember_unchecked(self, paths: list[str]) -> None:
+    def _remember_unchecked(self, paths: list[str], protocol: str = "zmodem") -> None:
         """上传列表每次勾选变化都记下来，点取消也不会丢。"""
-        self.unchecked_paths = [os.path.normpath(p) for p in paths]
+        normalized = [os.path.normpath(p) for p in paths]
+        if protocol == "dpuart":
+            self.dpuart_unchecked_paths = normalized
+        else:
+            self.unchecked_paths = normalized
+
+    def _upload_fields(self, protocol: str) -> tuple[list[str], list[str]]:
+        if protocol == "dpuart":
+            return self.dpuart_upload_paths, self.dpuart_unchecked_paths
+        return self.upload_paths, self.unchecked_paths
 
     def _save_settings(self) -> None:
         cfg = self.serial_config
@@ -201,8 +217,11 @@ class MainWindow(QMainWindow):
         self.settings.setValue("serial/rts", cfg.rts)
         for key, value in self.options.items():
             self.settings.setValue(f"options/{key}", value)
-        self.settings.setValue("zmodem/upload_list", self.upload_paths)
-        self.settings.setValue("zmodem/unchecked", self.unchecked_paths)
+        for protocol in ("zmodem", "dpuart"):
+            paths, unchecked = self._upload_fields(protocol)
+            self.settings.setValue(f"{protocol}/upload_list", paths)
+            self.settings.setValue(f"{protocol}/unchecked", unchecked)
+        self.settings.setValue("window/quick_protocol", self.quick_protocol)
         self.settings.setValue("window/quick_dock", self.quick_dock.isVisible())
         self.settings.setValue("window/geometry", self.saveGeometry())
         self.settings.sync()
@@ -288,10 +307,13 @@ class MainWindow(QMainWindow):
 
         # 右侧常驻的“快速发送”面板：不用每次点菜单去开上传列表
         self.quick_dock = QuickSendDock(self)
-        self.quick_dock.set_files(self.upload_paths, self.unchecked_paths)
+        self.quick_dock.set_protocol(self.quick_protocol)
+        paths, unchecked = self._upload_fields(self.quick_protocol)
+        self.quick_dock.set_files(paths, unchecked)
         self.quick_dock.send_requested.connect(self._quick_send)
         self.quick_dock.state_changed.connect(self._quick_state_changed)
-        self.quick_dock.more_requested.connect(self._open_upload_list)
+        self.quick_dock.more_requested.connect(self._open_quick_upload_list)
+        self.quick_dock.protocol_changed.connect(self._quick_protocol_changed)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.quick_dock)
         visible = bool(self.settings.value("window/quick_dock", True, type=bool))
         self.quick_dock.setVisible(visible)
@@ -322,8 +344,8 @@ class MainWindow(QMainWindow):
             "2. 传输 → 启动 Zmodem 上传（对端会自动接收，无需命令行）\n"
             "3. 支持 ZMODEM / DPUART / XMODEM / YMODEM / Kermit / ASCII / 二进制 / TFTP\n"
             "4. 把文件拖进窗口，可先选择协议再发送\n"
-            "5. 右侧“快速发送”面板勾选文件即可直接上传（窗口 → 显示快速发送面板）\n"
-            "6. 对端是 Linux shell 时，在上传列表里填写 rz -y\n\n"
+            "5. 右侧“快速发送”面板可切换 ZMODEM / DPUART，勾选文件即可直接上传\n"
+            "6. 对端是 Linux shell 时，在 ZMODEM 上传列表里填写 rz -y\n\n"
         )
 
     def _fill_ports(self) -> None:
@@ -394,6 +416,13 @@ class MainWindow(QMainWindow):
         self.act_recv_ymodem = self._make_action("接收 Ymodem…", self._recv_ymodem)
         self.act_send_dpuart = self._make_action("发送 DPUART…", self._send_dpuart)
         self.act_recv_dpuart = self._make_action("接收 DPUART…", self._recv_dpuart)
+        self.act_dpuart_upload_list = self._make_action(
+            "DPUART 上传列表…", self._open_dpuart_upload_list, enabled=True
+        )
+        self.act_start_dpuart_upload = self._make_action(
+            "启动 DPUART 上传", self._start_dpuart_upload
+        )
+        self.act_start_dpuart_upload.setToolTip("发送 DPUART 上传列表里勾选的文件")
         self.act_recv_zmodem = self._make_action("接收 Zmodem（等待）…", self._recv_zmodem)
         self.act_upload_list = self._make_action("Zmodem 上传列表…", self._open_upload_list,
                                                  enabled=True)
@@ -410,7 +439,7 @@ class MainWindow(QMainWindow):
         self.act_send_dpuart.setToolTip(
             "自定义 DPUART 协议：CRC32 校验、包大小可调，支持暂停后断开串口再继续"
         )
-        self.act_recv_dpuart.setToolTip("等待对端用 DPUART 发送单个文件")
+        self.act_recv_dpuart.setToolTip("等待对端用 DPUART 发送文件（可连续接收多个）")
         self.act_options = self._make_action("选项…", self._open_options, enabled=True)
         self.act_clear = self._make_action("清屏", self._clear_terminal, enabled=True)
         self.act_top = self._make_action("窗口始终置顶", self._toggle_top, enabled=True)
@@ -429,6 +458,7 @@ class MainWindow(QMainWindow):
             self.act_send_xmodem, self.act_recv_xmodem,
             self.act_send_ymodem, self.act_recv_ymodem,
             self.act_send_dpuart, self.act_recv_dpuart,
+            self.act_start_dpuart_upload,
             self.act_recv_zmodem, self.act_start_upload,
         ]
 
@@ -456,6 +486,8 @@ class MainWindow(QMainWindow):
         transfer_menu.addSeparator()
         transfer_menu.addAction(self.act_send_dpuart)
         transfer_menu.addAction(self.act_recv_dpuart)
+        transfer_menu.addAction(self.act_dpuart_upload_list)
+        transfer_menu.addAction(self.act_start_dpuart_upload)
         transfer_menu.addSeparator()
         transfer_menu.addAction(self.act_recv_zmodem)
         transfer_menu.addAction(self.act_upload_list)
@@ -473,6 +505,7 @@ class MainWindow(QMainWindow):
         tools_menu.addSeparator()
         tools_menu.addAction(self.act_tftp)
         tools_menu.addAction(self.act_upload_list)
+        tools_menu.addAction(self.act_dpuart_upload_list)
 
         window_menu = self.menuBar().addMenu("窗口(&W)")
         window_menu.addAction(self.act_clear)
@@ -942,12 +975,18 @@ class MainWindow(QMainWindow):
             return
         self._start_dpuart(path)
 
-    def _start_dpuart(self, path: str) -> None:
+    def _start_dpuart(self, paths: str | list[str]) -> None:
+        if isinstance(paths, str):
+            paths = [paths]
+        files = [p for p in paths if os.path.isfile(p)]
+        if not files:
+            QMessageBox.warning(self, "DPUART 发送", "没有有效的待发送文件。")
+            return
         try:
             packet_size = int(self.options.get("dpuart_packet_size", 4096))
             session = DpuartSender(
                 self.transport,
-                path,
+                paths=files,
                 packet_size=packet_size,
                 start_timeout=600.0,
                 ack_timeout=self._dpuart_ack_timeout(packet_size),
@@ -984,9 +1023,22 @@ class MainWindow(QMainWindow):
 
     def _quick_state_changed(self, paths, unchecked) -> None:
         """面板里增删、勾选、排序后立即落盘，重启后与上次一致。"""
-        self.upload_paths = [os.path.normpath(p) for p in paths]
-        self._remember_unchecked(unchecked)
+        protocol = self.quick_dock.current_protocol()
+        normalized = [os.path.normpath(p) for p in paths]
+        if protocol == "dpuart":
+            self.dpuart_upload_paths = normalized
+        else:
+            self.upload_paths = normalized
+        self._remember_unchecked(unchecked, protocol=protocol)
         self._save_settings()
+
+    def _quick_protocol_changed(self, protocol: str) -> None:
+        if protocol not in ("zmodem", "dpuart"):
+            protocol = "zmodem"
+        self.quick_protocol = protocol
+        paths, unchecked = self._upload_fields(protocol)
+        self.quick_dock.set_files(paths, unchecked)
+        self.settings.setValue("window/quick_protocol", protocol)
 
     def _quick_send(self, paths) -> None:
         if not paths:
@@ -994,12 +1046,17 @@ class MainWindow(QMainWindow):
             return
         if not self._require_connection():
             return
-        self._start_zmodem_send(list(paths), self.options.get("remote_command", ""))
+        protocol = self.quick_dock.current_protocol()
+        if protocol == "dpuart":
+            self._start_dpuart(list(paths))
+        else:
+            self._start_zmodem_send(list(paths), self.options.get("remote_command", ""))
 
-    def _checked_upload_paths(self) -> list[str]:
+    def _checked_upload_paths(self, protocol: str = "zmodem") -> list[str]:
         """上传列表里当前勾选的文件，排除上次取消勾选的。"""
-        skipped = {os.path.normcase(os.path.abspath(p)) for p in self.unchecked_paths}
-        return [p for p in self.upload_paths
+        paths, unchecked = self._upload_fields(protocol)
+        skipped = {os.path.normcase(os.path.abspath(p)) for p in unchecked}
+        return [p for p in paths
                 if os.path.normcase(os.path.abspath(p)) not in skipped]
 
     def _start_zmodem_upload(self) -> None:
@@ -1020,20 +1077,38 @@ class MainWindow(QMainWindow):
 
     def _save_upload_dialog(self, dialog: ZmodemUploadDialog) -> bool:
         """保存上传列表的改动（列表、勾选、远端命令），返回是否要立即发送。"""
-        self.upload_paths = list(dialog.paths)
-        self._remember_unchecked(dialog.unchecked_paths())
-        self.options["remote_command"] = dialog.remote_command
+        protocol = getattr(dialog, "protocol", "zmodem")
+        paths = list(dialog.paths)
+        unchecked = dialog.unchecked_paths()
+        if protocol == "dpuart":
+            self.dpuart_upload_paths = paths
+            self._remember_unchecked(unchecked, protocol="dpuart")
+        else:
+            self.upload_paths = paths
+            self._remember_unchecked(unchecked)
+            self.options["remote_command"] = dialog.remote_command
         self._save_settings()
-        self.quick_dock.set_files(self.upload_paths, self.unchecked_paths)
+        if self.quick_dock.current_protocol() == protocol:
+            self.quick_dock.set_files(paths, unchecked)
         return bool(dialog.start_transfer)
 
-    def _open_upload_list(self) -> None:
-        dialog = ZmodemUploadDialog(
-            self.upload_paths,
-            self.options.get("remote_command", ""),
-            self,
-            unchecked=self.unchecked_paths,
-        )
+    def _open_quick_upload_list(self) -> None:
+        self._open_upload_dialog(self.quick_dock.current_protocol())
+
+    def _open_upload_dialog(self, protocol: str) -> None:
+        if protocol == "dpuart":
+            dialog = DpuartUploadDialog(
+                self.dpuart_upload_paths,
+                self,
+                unchecked=self.dpuart_unchecked_paths,
+            )
+        else:
+            dialog = ZmodemUploadDialog(
+                self.upload_paths,
+                self.options.get("remote_command", ""),
+                self,
+                unchecked=self.unchecked_paths,
+            )
         if dialog.exec() != ZmodemUploadDialog.DialogCode.Accepted:
             # 取消：本次的添加、移出、勾选改动全部作废
             return
@@ -1042,8 +1117,33 @@ class MainWindow(QMainWindow):
             return
         if not self._require_connection():
             return
-        # 只发送勾选的文件；未勾选的仍保留在列表里，方便下次再选
-        self._start_zmodem_send(list(dialog.selected), dialog.remote_command)
+        paths = list(dialog.selected)
+        if protocol == "dpuart":
+            self._start_dpuart(paths)
+        else:
+            self._start_zmodem_send(paths, dialog.remote_command)
+
+    def _open_upload_list(self) -> None:
+        self._open_upload_dialog("zmodem")
+
+    def _open_dpuart_upload_list(self) -> None:
+        self._open_upload_dialog("dpuart")
+
+    def _start_dpuart_upload(self) -> None:
+        if not self._require_connection():
+            return
+        if not self.dpuart_upload_paths:
+            self._open_dpuart_upload_list()
+            return
+        paths = self._checked_upload_paths("dpuart")
+        if not paths:
+            QMessageBox.information(
+                self, "DPUART 上传",
+                "上传列表里的文件都没勾选，请先在“DPUART 上传列表…”里勾选要发送的文件。",
+            )
+            self._open_dpuart_upload_list()
+            return
+        self._start_dpuart(paths)
 
     def _send_script(self) -> None:
         if not self._require_connection():
@@ -1136,7 +1236,7 @@ class MainWindow(QMainWindow):
             self.settings.setValue("options/remote_command", remote_command)
             self._start_zmodem_send(files, remote_command)
         elif protocol == "dpuart":
-            self._start_dpuart(files[0])
+            self._start_dpuart(files)
         elif protocol == "ymodem":
             self._start_ymodem(files)
         elif protocol == "xmodem":
@@ -1243,6 +1343,7 @@ class MainWindow(QMainWindow):
         self.act_start_upload.setEnabled(connected and not busy)
         self.act_recv_zmodem.setEnabled(connected and not busy)
         self.act_upload_list.setEnabled(not busy)
+        self.act_dpuart_upload_list.setEnabled(not busy)
         paused_reconnect = busy and not connected and self._session_disconnect_safe()
         self.act_toggle.setEnabled(not busy or paused_reconnect)
         self.act_toggle.setText("断开" if connected else "连接")
