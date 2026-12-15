@@ -583,7 +583,7 @@ class ZmodemSender(TransferSession):
             # 偏移，主循环会从旧位置发整批数据，对端会连回多个 ZRPOS，
             # 被误判成“连续要求重发同一数据段”。
             if pause_state["pending"] is not None:
-                sync_deadline = time.monotonic() + min(self.ack_timeout, 1.0)
+                sync_deadline = time.monotonic() + 1.0
                 while (
                     pause_state["pending"] is not None
                     and time.monotonic() < sync_deadline
