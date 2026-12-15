@@ -24,6 +24,7 @@ sys.path.insert(0, str(BASE))
 if (BASE / "libs").is_dir() and sys.version_info[:2] == (3, 14):
     sys.path.insert(0, str(BASE / "libs"))
 
+from serialtransfer.core.protocols.dpuart import DpuartReceiver, DpuartSender
 from serialtransfer.core.protocols.kermit import KermitReceiver, KermitSender
 from serialtransfer.core.protocols.xmodem import XmodemReceiver, XmodemSender
 from serialtransfer.core.protocols.ymodem import YmodemReceiver, YmodemSender
@@ -45,9 +46,12 @@ def main() -> int:
     parser.add_argument("--rx", required=True, help="接收端串口，例如 COM6")
     parser.add_argument("--baud", type=int, default=115200, help="波特率，最高 15000000")
     parser.add_argument("--size", type=int, default=64, help="测试文件大小（KB）")
-    parser.add_argument("--protocol", choices=("zmodem", "ymodem", "xmodem", "kermit"),
+    parser.add_argument("--protocol",
+                        choices=("zmodem", "dpuart", "ymodem", "xmodem", "kermit"),
                         default="zmodem")
     parser.add_argument("--frame", type=int, default=4096, help="ZMODEM 帧大小，默认 4096")
+    parser.add_argument("--packet", type=int, default=4096,
+                        help="DPUART 包大小（128～16384），默认 4096")
     parser.add_argument("--pattern", choices=("random", "zeros", "ff"), default="random",
                         help="测试数据：random（默认）/ zeros / ff")
     parser.add_argument("--keep", action="store_true", help="保留测试文件")
@@ -85,6 +89,12 @@ def main() -> int:
         receiver = ZmodemReceiver(rx_transport, str(out), start_timeout=30)
         sender = ZmodemSender(tx_transport, [str(source)], handshake_timeout=30,
                               frame_size=args.frame)
+        expected = out / source.name
+    elif args.protocol == "dpuart":
+        receiver = DpuartReceiver(rx_transport, str(out), start_timeout=30)
+        timeout = max(5.0, args.packet * 10.0 / max(1, args.baud) * 3.0 + 2.0)
+        sender = DpuartSender(tx_transport, str(source), packet_size=args.packet,
+                              start_timeout=30, ack_timeout=timeout)
         expected = out / source.name
     elif args.protocol == "ymodem":
         receiver = YmodemReceiver(rx_transport, str(out), start_timeout=30)

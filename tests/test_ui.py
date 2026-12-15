@@ -27,6 +27,7 @@ from serialtransfer.core.common import (
     format_transfer_summary,
 )
 from serialtransfer.core.protocols.base import TransferSession
+from serialtransfer.core.protocols.dpuart import DpuartSender
 from serialtransfer.core.protocols.kermit import KermitReceiver
 from serialtransfer.core.protocols.ymodem import YmodemReceiver
 from serialtransfer.core.protocols.zmodem import ZmodemReceiver
@@ -66,6 +67,8 @@ class TestUI(unittest.TestCase):
         self.assertIn("启动 Zmodem 上传", texts)
         self.assertIn("发送 Xmodem…", texts)
         self.assertIn("发送 Ymodem…", texts)
+        self.assertIn("发送 DPUART…", texts)
+        self.assertIn("接收 DPUART…", texts)
         self.assertFalse(self.window.act_start_upload.isEnabled())
 
     def test_terminal_keys(self):
@@ -183,6 +186,26 @@ class TestUI(unittest.TestCase):
         dialog._finish()
         dialog.close()
 
+    def test_dpuart_dialog_shows_pause_ready_status(self):
+        temp = make_temp_dir()
+        try:
+            source = temp / "a.bin"
+            source.write_bytes(b"x")
+            sender = DpuartSender(None, str(source))
+            worker = TransferWorker(sender)
+            dialog = TransferDialog("DPUART 发送")
+            dialog.bind(worker)
+            self.assertFalse(dialog.pause_button.isHidden())
+            dialog.pause_button.click()
+            self.assertTrue(sender.paused)
+            worker.pause_ready.emit(True)
+            self.app.processEvents()
+            self.assertIn("可断开串口", dialog.status_label.text())
+            dialog._finish()
+            dialog.close()
+        finally:
+            remove_temp_dir(temp)
+
     def test_receive_dialog_has_no_pause_button(self):
         class NotPausable(TransferSession):
             def run(self):
@@ -194,6 +217,57 @@ class TestUI(unittest.TestCase):
         self.assertFalse(dialog.pause_button.isEnabled())
         dialog._finish()
         dialog.close()
+
+    def test_disconnect_with_paused_dpuart_does_not_cancel(self):
+        """DPUART 暂停握手完成后，断开串口不能取消传输，且要允许重新连接。"""
+        window = self.window
+
+        class Session:
+            disconnect_safe = True
+
+        class Worker:
+            def __init__(self):
+                self.session = Session()
+                self.cancelled = False
+
+            def isRunning(self):
+                return True
+
+            def cancel(self):
+                self.cancelled = True
+
+        class Transport:
+            def __init__(self):
+                self.is_open = True
+                self.closed = False
+                self.config = None
+                self.error = None
+
+            def close(self):
+                self.is_open = False
+                self.closed = True
+
+        transport = Transport()
+        worker = Worker()
+        original = (window.transport, window.worker, window._busy,
+                    window.transfer_dialog)
+        try:
+            window.transport = transport
+            window.worker = worker
+            window._busy = True
+            window.transfer_dialog = None
+            self.assertTrue(window._session_disconnect_safe())
+            window._disconnect()
+            self.assertTrue(transport.closed)
+            self.assertFalse(worker.cancelled)
+            self.assertFalse(transport.is_open)
+            self.assertTrue(window.port_combo.isEnabled())
+            self.assertTrue(window.baud_combo.isEnabled())
+            self.assertTrue(window.act_toggle.isEnabled())
+        finally:
+            (window.transport, window.worker, window._busy,
+             window.transfer_dialog) = original
+            window._update_actions()
 
     def test_worker_excludes_pause_time(self):
         class Waiting(TransferSession):
@@ -527,11 +601,17 @@ class TestUI(unittest.TestCase):
         self.assertTrue(values["auto_receive"])
         self.assertIn("download_dir", values)
         self.assertIn("overwrite", values)
+        self.assertEqual(values.get("dpuart_packet_size"), 4096)
 
         tabs = dialog.findChild(QTabWidget)
         titles = [tabs.tabText(i) for i in range(tabs.count())]
         self.assertIn("接收", titles)
         self.assertIn("ZMODEM", titles)
+        self.assertIn("DPUART", titles)
+        dialog.dpuart_packet_size.setCurrentIndex(
+            dialog.dpuart_packet_size.findData(8192)
+        )
+        self.assertEqual(dialog.values()["dpuart_packet_size"], 8192)
         dialog.close()
 
     def test_receive_dir_is_shared_by_all_protocols(self):
@@ -573,12 +653,15 @@ class TestUI(unittest.TestCase):
             model = multi.protocol_combo.model()
             xmodem_row = multi.protocol_combo.findData("xmodem")
             self.assertFalse(model.item(xmodem_row).isEnabled())
+            self.assertFalse(model.item(multi.protocol_combo.findData("dpuart")).isEnabled())
             self.assertTrue(model.item(multi.protocol_combo.findData("ymodem")).isEnabled())
             self.assertEqual(multi.file_list.count(), 2)
 
             single = ProtocolChooseDialog([str(first)])
             self.assertTrue(single.protocol_combo.model()
                             .item(single.protocol_combo.findData("xmodem")).isEnabled())
+            self.assertTrue(single.protocol_combo.model()
+                            .item(single.protocol_combo.findData("dpuart")).isEnabled())
             single.protocol_combo.setCurrentIndex(
                 single.protocol_combo.findData("xmodem")
             )
@@ -629,7 +712,8 @@ class TestUI(unittest.TestCase):
         """拖放 → 选协议 → 调用对应协议的发送入口。"""
         temp = make_temp_dir()
         names = ("_start_zmodem_send", "_start_ymodem", "_start_xmodem",
-                 "_start_kermit", "_start_binary", "_start_ascii")
+                 "_start_kermit", "_start_binary", "_start_ascii",
+                 "_start_dpuart")
         originals = {name: getattr(self.window, name) for name in names}
         calls = []
         transport = self.window.transport
@@ -659,9 +743,12 @@ class TestUI(unittest.TestCase):
             self.window._send_files_via("ymodem", [str(first), str(second)])
             self.window._send_files_via("xmodem", [str(first), str(second)])
             self.window._send_files_via("binary", [str(first)])
+            self.window._send_files_via("dpuart", [str(first), str(second)])
             self.assertEqual([c[0] for c in calls],
-                             ["_start_ymodem", "_start_xmodem", "_start_binary"])
+                             ["_start_ymodem", "_start_xmodem", "_start_binary",
+                              "_start_dpuart"])
             self.assertEqual(calls[1][1], (str(first),))
+            self.assertEqual(calls[3][1], (str(first),))
         finally:
             for name, func in originals.items():
                 setattr(self.window, name, func)

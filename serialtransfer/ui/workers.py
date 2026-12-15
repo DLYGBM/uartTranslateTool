@@ -19,12 +19,16 @@ class TransferWorker(QThread):
     succeeded = pyqtSignal(object)     # TransferResult
     failed = pyqtSignal(str)
     cancelled = pyqtSignal()
+    pause_ready = pyqtSignal(bool)     # DPUART：暂停握手/继续握手完成
 
     def __init__(self, session: TransferSession, parent=None) -> None:
         super().__init__(parent)
         self.session = session
         # 协议层的进度回调直接转发为 Qt 信号（跨线程自动排队）
         self.session.progress = self.progress.emit
+        # 支持暂停握手的协议（DPUART）在可以安全断开串口时通知界面
+        if hasattr(self.session, "on_pause_ready"):
+            self.session.on_pause_ready = self.pause_ready.emit
         self.duration = 0.0
 
     def run(self) -> None:

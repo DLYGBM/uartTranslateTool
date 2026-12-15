@@ -283,6 +283,8 @@ class TransferDialog(QDialog):
         worker.succeeded.connect(self._on_success)
         worker.failed.connect(self._on_failed)
         worker.cancelled.connect(self._on_cancelled)
+        if hasattr(worker, "pause_ready"):
+            worker.pause_ready.connect(self._on_pause_ready)
         session = getattr(worker, "session", None)
         mutable = bool(getattr(session, "destination_mutable", False))
         self.change_dir_button.setVisible(mutable and bool(self.destination))
@@ -293,6 +295,11 @@ class TransferDialog(QDialog):
         self.pause_button.setVisible(pausable)
         self.pause_button.setEnabled(pausable)
         self.pause_button.setText("暂停")
+        if hasattr(session, "on_pause_ready"):
+            self.pause_button.setToolTip(
+                "DPUART：暂停并得到对端确认后可以断开串口；"
+                "重新连接后点“继续”，从断点接着传。"
+            )
 
     def start(self) -> None:
         self.show()
@@ -410,6 +417,15 @@ class TransferDialog(QDialog):
         self.button.setEnabled(True)
         self.button.style().unpolish(self.button)
         self.button.style().polish(self.button)
+
+    def _on_pause_ready(self, ready: bool) -> None:
+        """DPUART 暂停握手完成：此时断开串口不会中断传输。"""
+        if self.running and ready and self.paused:
+            self.status_label.setText("已暂停（可断开串口；重新连接后点“继续”）")
+
+    def set_pause_hint(self, text: str) -> None:
+        if self.running:
+            self.status_label.setText(text)
 
     def _toggle_pause(self) -> None:
         if not self.running or self.worker is None:
@@ -868,6 +884,8 @@ class TftpDialog(QDialog):
 PROTOCOL_CHOICES: tuple[tuple[str, str, str], ...] = (
     ("zmodem", "ZMODEM 上传（推荐）",
      "速度快、支持多文件；对端是本软件时自动接收，对端是 Linux shell 时自动发送远端命令。"),
+    ("dpuart", "DPUART 上传",
+     "自定义协议、单文件；带 CRC32/SHA-256 校验，可设包大小，暂停后可断开串口再继续。"),
     ("ymodem", "YMODEM 上传",
      "支持多文件并携带文件名；需要对方先点“接收 Ymodem”。"),
     ("xmodem", "XMODEM 上传",
@@ -881,7 +899,7 @@ PROTOCOL_CHOICES: tuple[tuple[str, str, str], ...] = (
 )
 
 #: 只支持单个文件的协议
-SINGLE_FILE_PROTOCOLS = ("xmodem", "ascii", "binary")
+SINGLE_FILE_PROTOCOLS = ("xmodem", "ascii", "binary", "dpuart")
 
 
 class ProtocolChooseDialog(QDialog):
@@ -960,7 +978,7 @@ class ProtocolChooseDialog(QDialog):
         layout.addLayout(bottom)
 
         if multi:
-            for key in ("xmodem", "ascii", "binary"):
+            for key in SINGLE_FILE_PROTOCOLS:
                 row = self.protocol_combo.findData(key)
                 item = self.protocol_combo.model().item(row) if row >= 0 else None
                 if item is not None:
@@ -1049,7 +1067,7 @@ class OptionsDialog(QDialog):
         rform.addRow("", self.overwrite)
 
         rhint = QLabel(
-            "ZMODEM / YMODEM / XMODEM / Kermit / ASCII / TFTP 接收都默认保存到这个目录；"
+            "ZMODEM / DPUART / YMODEM / XMODEM / Kermit / ASCII / TFTP 接收都默认保存到这个目录；"
             "接收时还可以在进度窗口点“更改…”临时换目录。"
         )
         rhint.setWordWrap(True)
@@ -1081,6 +1099,29 @@ class OptionsDialog(QDialog):
         self.remote_command.setPlaceholderText("可选，例如 rz -y；对端是本软件时留空")
         zform.addRow("默认远端命令", self.remote_command)
         tabs.addTab(ztab, "ZMODEM")
+
+        # DPUART
+        dtab = QWidget()
+        dform = QFormLayout(dtab)
+        self.dpuart_packet_size = QComboBox()
+        for value in (128, 256, 512, 1024, 2048, 4096, 8192, 16384):
+            self.dpuart_packet_size.addItem(f"{value} 字节", value)
+        index = self.dpuart_packet_size.findData(
+            int(options.get("dpuart_packet_size", 4096))
+        )
+        self.dpuart_packet_size.setCurrentIndex(max(0, index))
+        dform.addRow("发送包大小", self.dpuart_packet_size)
+
+        self.dpuart_hint = QLabel(
+            "DPUART 每个数据包带 CRC32，整个文件再校验 SHA-256；校验出错会 NAK 并自动重发。\n"
+            "发送时点“暂停”，接收方确认后可以断开串口；重新连接后点进度窗口的“继续”，"
+            "程序会发送继续帧从断点接着传。\n"
+            "单次传一个文件；包大小只在发送端生效，接收端自动适应。"
+        )
+        self.dpuart_hint.setWordWrap(True)
+        self.dpuart_hint.setObjectName("hint")
+        dform.addRow("", self.dpuart_hint)
+        tabs.addTab(dtab, "DPUART")
 
         # 说明
         hint = QLabel(
@@ -1117,6 +1158,7 @@ class OptionsDialog(QDialog):
             "overwrite": self.overwrite.isChecked(),
             "handshake_timeout": self.handshake_timeout.value(),
             "frame_size": self.frame_size.currentData(),
+            "dpuart_packet_size": self.dpuart_packet_size.currentData(),
             "remote_command": self.remote_command.text().strip(),
         })
         return result
@@ -1149,6 +1191,14 @@ class HelpDialog(QDialog):
             </ol>
             <p>如果对端是 Linux shell：在“ZMODEM 上传列表”的“远端启动命令”中填 <code>rz -y</code>，
             程序会先自动发送该命令再开始。</p>
+            <h3>DPUART（可暂停、断线续传）</h3>
+            <p>接收端先点“传输 → 接收 DPUART…”，发送端再点“传输 → 发送 DPUART…”。
+            DPUART 是本软件的自定义单文件协议：每个数据包带 CRC32，整文件再校验 SHA-256，
+            校验失败会自动重发。发送包大小在“工具 → 选项 → DPUART”设置，可选 128 字节到 16 KB。</p>
+            <p>暂停：在发送端进度窗口点“暂停”，等接收方确认后状态会提示可以断开串口；
+            这时关闭串口或拔掉 USB 线都不会中断传输。重新连接串口后点“继续”，程序会发送
+            继续帧，接收方回确认帧，然后从已确认的位置接着传。接收端不需要点“继续”。
+            两端程序都必须保持打开；只传一个文件；暂停握手尚未完成时断开仍会取消传输。</p>
             <h3>快速发送面板</h3>
             <p>窗口右侧的“快速发送”是常驻的上传列表：添加或拖入文件、勾选后点“开始上传”即可，
             不需要每次走“传输”菜单。面板和“Zmodem 上传列表…”共用同一份列表与勾选状态，

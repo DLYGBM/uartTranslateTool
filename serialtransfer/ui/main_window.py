@@ -26,6 +26,7 @@ from PyQt6.QtWidgets import (
 from .. import __app_name__, __version__
 from ..core.common import TransferResult, format_transfer_summary, human_size
 from ..core.protocols.ascii import AsciiSender, BinarySender, RawReceiver
+from ..core.protocols.dpuart import DpuartReceiver, DpuartSender
 from ..core.protocols.kermit import KermitReceiver, KermitSender
 from ..core.protocols.xmodem import XmodemReceiver, XmodemSender
 from ..core.protocols.ymodem import YmodemReceiver, YmodemSender
@@ -130,6 +131,7 @@ class MainWindow(QMainWindow):
             "overwrite": False,
             "handshake_timeout": 20,
             "frame_size": 4096,
+            "dpuart_packet_size": 4096,
             "remote_command": "",
             "drop_protocol": "zmodem",
         }
@@ -318,7 +320,7 @@ class MainWindow(QMainWindow):
             "────────────────────────────────────────────\n"
             "1. 选择串口与波特率，点击“连接”\n"
             "2. 传输 → 启动 Zmodem 上传（对端会自动接收，无需命令行）\n"
-            "3. 支持 ZMODEM / XMODEM / YMODEM / Kermit / ASCII / 二进制 / TFTP\n"
+            "3. 支持 ZMODEM / DPUART / XMODEM / YMODEM / Kermit / ASCII / 二进制 / TFTP\n"
             "4. 把文件拖进窗口，可先选择协议再发送\n"
             "5. 右侧“快速发送”面板勾选文件即可直接上传（窗口 → 显示快速发送面板）\n"
             "6. 对端是 Linux shell 时，在上传列表里填写 rz -y\n\n"
@@ -390,6 +392,8 @@ class MainWindow(QMainWindow):
         self.act_recv_xmodem = self._make_action("接收 Xmodem…", self._recv_xmodem)
         self.act_send_ymodem = self._make_action("发送 Ymodem…", self._send_ymodem)
         self.act_recv_ymodem = self._make_action("接收 Ymodem…", self._recv_ymodem)
+        self.act_send_dpuart = self._make_action("发送 DPUART…", self._send_dpuart)
+        self.act_recv_dpuart = self._make_action("接收 DPUART…", self._recv_dpuart)
         self.act_recv_zmodem = self._make_action("接收 Zmodem（等待）…", self._recv_zmodem)
         self.act_upload_list = self._make_action("Zmodem 上传列表…", self._open_upload_list,
                                                  enabled=True)
@@ -403,6 +407,10 @@ class MainWindow(QMainWindow):
         self.act_stop = self._make_action("停止当前传输", self._stop_transfer)
         self.act_send_kermit.setToolTip("Kermit 基础子集（实验性）；大文件建议使用 ZMODEM")
         self.act_recv_kermit.setToolTip("Kermit 基础子集（实验性）；大文件建议使用 ZMODEM")
+        self.act_send_dpuart.setToolTip(
+            "自定义 DPUART 协议：CRC32 校验、包大小可调，支持暂停后断开串口再继续"
+        )
+        self.act_recv_dpuart.setToolTip("等待对端用 DPUART 发送单个文件")
         self.act_options = self._make_action("选项…", self._open_options, enabled=True)
         self.act_clear = self._make_action("清屏", self._clear_terminal, enabled=True)
         self.act_top = self._make_action("窗口始终置顶", self._toggle_top, enabled=True)
@@ -420,6 +428,7 @@ class MainWindow(QMainWindow):
             self.act_send_kermit, self.act_recv_kermit,
             self.act_send_xmodem, self.act_recv_xmodem,
             self.act_send_ymodem, self.act_recv_ymodem,
+            self.act_send_dpuart, self.act_recv_dpuart,
             self.act_recv_zmodem, self.act_start_upload,
         ]
 
@@ -444,6 +453,9 @@ class MainWindow(QMainWindow):
         transfer_menu.addSeparator()
         transfer_menu.addAction(self.act_send_ymodem)
         transfer_menu.addAction(self.act_recv_ymodem)
+        transfer_menu.addSeparator()
+        transfer_menu.addAction(self.act_send_dpuart)
+        transfer_menu.addAction(self.act_recv_dpuart)
         transfer_menu.addSeparator()
         transfer_menu.addAction(self.act_recv_zmodem)
         transfer_menu.addAction(self.act_upload_list)
@@ -520,14 +532,42 @@ class MainWindow(QMainWindow):
         self._apply_options()
         self.terminal.reset_decoder()
         self.terminal.append_message(f"已连接 {cfg.port}  {cfg.baudrate} {cfg.bytesize}{cfg.parity}{int(cfg.stopbits)}")
+        if self.worker is not None and self.worker.isRunning():
+            try:
+                self.transport.begin_session()
+            except Exception:
+                pass
+            if self._session_disconnect_safe() and self.transfer_dialog is not None:
+                self.transfer_dialog.set_pause_hint(self._pause_hint(connected=True))
         self._update_actions()
         self._update_status()
         self.terminal.setFocus()
 
+    def _session_disconnect_safe(self) -> bool:
+        """当前传输是否已经暂停并确认，可以关闭串口而暂不取消。"""
+        worker = self.worker
+        if worker is None:
+            return False
+        session = getattr(worker, "session", None)
+        return bool(getattr(session, "disconnect_safe", False))
+
+    def _pause_hint(self, connected: bool) -> str:
+        worker = self.worker
+        session = getattr(worker, "session", None) if worker is not None else None
+        local_control = bool(getattr(session, "supports_pause", False))
+        if connected:
+            if local_control:
+                return "已暂停（已重新连接，点“继续”恢复传输）"
+            return "已暂停（已重新连接，等待发送方继续）"
+        if local_control:
+            return "已暂停（串口已断开，重新连接后点“继续”）"
+        return "已暂停（串口已断开，重新连接后等待发送方继续）"
+
     def _disconnect(self) -> None:
         if not self.transport.is_open and self.worker is None:
             return
-        if self.worker is not None and self.worker.isRunning():
+        safe_pause = self._session_disconnect_safe()
+        if self.worker is not None and self.worker.isRunning() and not safe_pause:
             answer = QMessageBox.question(
                 self, "断开串口",
                 "当前正在传输，确定要断开吗？传输将中断。",
@@ -543,6 +583,8 @@ class MainWindow(QMainWindow):
         self.terminal.input_enabled = True
         self.terminal.append_message("串口已断开", "#F59E0B")
         self._sniff_tail = b""
+        if safe_pause and self.transfer_dialog is not None:
+            self.transfer_dialog.set_pause_hint(self._pause_hint(connected=False))
         self._update_actions()
         self._update_status()
 
@@ -882,6 +924,53 @@ class MainWindow(QMainWindow):
                                  overwrite=bool(self.options.get("overwrite", False)))
         self._start_session(session, "YMODEM 接收", destination=directory)
 
+    # ------------------------------------------------------------------
+    # DPUART
+    # ------------------------------------------------------------------
+    def _dpuart_ack_timeout(self, packet_size: int) -> float:
+        """按波特率和包大小给出确认超时，低波特率大包时不会误判超时。"""
+        baud = max(1, int(self.serial_config.baudrate or 0))
+        return max(5.0, packet_size * 10.0 / baud * 3.0 + 2.0)
+
+    def _send_dpuart(self) -> None:
+        if not self._require_connection():
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择 DPUART 发送文件", "", "所有文件 (*.*)"
+        )
+        if not path:
+            return
+        self._start_dpuart(path)
+
+    def _start_dpuart(self, path: str) -> None:
+        try:
+            packet_size = int(self.options.get("dpuart_packet_size", 4096))
+            session = DpuartSender(
+                self.transport,
+                path,
+                packet_size=packet_size,
+                start_timeout=600.0,
+                ack_timeout=self._dpuart_ack_timeout(packet_size),
+            )
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "DPUART 发送", f"无法开始发送：{exc}")
+            return
+        self._start_session(session, "DPUART 发送")
+
+    def _recv_dpuart(self) -> None:
+        if not self._require_connection():
+            return
+        directory = self._receive_dir("DPUART 接收")
+        if not directory:
+            return
+        session = DpuartReceiver(
+            self.transport,
+            directory,
+            overwrite=bool(self.options.get("overwrite", False)),
+            start_timeout=600.0,
+        )
+        self._start_session(session, "DPUART 接收", destination=directory)
+
     def _recv_zmodem(self) -> None:
         if not self._require_connection():
             return
@@ -1046,6 +1135,8 @@ class MainWindow(QMainWindow):
             self.options["remote_command"] = remote_command
             self.settings.setValue("options/remote_command", remote_command)
             self._start_zmodem_send(files, remote_command)
+        elif protocol == "dpuart":
+            self._start_dpuart(files[0])
         elif protocol == "ymodem":
             self._start_ymodem(files)
         elif protocol == "xmodem":
@@ -1136,8 +1227,8 @@ class MainWindow(QMainWindow):
             self, "关于",
             f"<h3>{__app_name__} {__version__}</h3>"
             "<p>基于 PyQt6 的串口终端与文件传输工具。</p>"
-            "<p>支持 ZMODEM（自动接收/自动上传）、XMODEM、YMODEM、Kermit、"
-            "ASCII、二进制和 TFTP。</p>"
+            "<p>支持 ZMODEM（自动接收/自动上传）、DPUART（可暂停断线续传）、"
+            "XMODEM、YMODEM、Kermit、ASCII、二进制和 TFTP。</p>"
             f"<p>Qt {QT_VERSION_STR} · PyQt {PYQT_VERSION_STR} · pyserial {serial.VERSION}</p>"
         )
 
@@ -1152,16 +1243,17 @@ class MainWindow(QMainWindow):
         self.act_start_upload.setEnabled(connected and not busy)
         self.act_recv_zmodem.setEnabled(connected and not busy)
         self.act_upload_list.setEnabled(not busy)
-        self.act_toggle.setEnabled(not busy)
+        paused_reconnect = busy and not connected and self._session_disconnect_safe()
+        self.act_toggle.setEnabled(not busy or paused_reconnect)
         self.act_toggle.setText("断开" if connected else "连接")
         self.connect_button.setText("断开" if connected else "连接")
         self.connect_button.setObjectName("danger" if connected else "primary")
         self.connect_button.style().unpolish(self.connect_button)
         self.connect_button.style().polish(self.connect_button)
-        self.port_combo.setEnabled(not connected and not busy)
-        self.baud_combo.setEnabled(not connected and not busy)
-        self.settings_button.setEnabled(not busy)
-        self.act_serial_settings.setEnabled(not busy)
+        self.port_combo.setEnabled((not connected and not busy) or paused_reconnect)
+        self.baud_combo.setEnabled((not connected and not busy) or paused_reconnect)
+        self.settings_button.setEnabled(not busy or paused_reconnect)
+        self.act_serial_settings.setEnabled(not busy or paused_reconnect)
         self.act_options.setEnabled(not busy)
         self.act_stop.setEnabled(busy)
         self.terminal.input_enabled = not busy
