@@ -532,8 +532,8 @@ class ZmodemUploadDialog(QDialog):
             hint_text = (
                 "勾选要上传的文件，点击“开始上传”后本机立即发起 DPUART，按列表顺序"
                 "逐个发送勾选的文件。只想保存列表和勾选（不发送）就点“确定”；"
-                "点“取消”则本次改动全部作废。接收端需要先点“接收 DPUART…”，"
-                "发送包大小在“工具 → 选项 → DPUART”设置。"
+                "点“取消”则本次改动全部作废。对端保持空闲即可自动接收，也可以先点"
+                "“接收 DPUART…”；发送包大小在“工具 → 选项 → DPUART”设置。"
             )
         else:
             hint_text = (
@@ -1100,6 +1100,12 @@ class OptionsDialog(QDialog):
         self.overwrite.setChecked(bool(options.get("overwrite", False)))
         rform.addRow("", self.overwrite)
 
+        self.auto_receive = QCheckBox(
+            "自动接收 ZMODEM / DPUART（对端发起时自动开始，无需敲 rz）"
+        )
+        self.auto_receive.setChecked(bool(options.get("auto_receive", True)))
+        rform.addRow("", self.auto_receive)
+
         rhint = QLabel(
             "ZMODEM / DPUART / YMODEM / XMODEM / Kermit / ASCII / TFTP 接收都默认保存到这个目录；"
             "接收时还可以在进度窗口点“更改…”临时换目录。"
@@ -1112,10 +1118,6 @@ class OptionsDialog(QDialog):
         # ZMODEM
         ztab = QWidget()
         zform = QFormLayout(ztab)
-        self.auto_receive = QCheckBox("自动接收 ZMODEM（对端发起时自动开始，无需敲 rz）")
-        self.auto_receive.setChecked(bool(options.get("auto_receive", True)))
-        zform.addRow("", self.auto_receive)
-
         self.handshake_timeout = QSpinBox()
         self.handshake_timeout.setRange(5, 180)
         self.handshake_timeout.setSuffix(" 秒")
@@ -1160,8 +1162,9 @@ class OptionsDialog(QDialog):
         # 说明
         hint = QLabel(
             "自动接收原理：接收端在终端空闲时检测 ZMODEM 的 ZRQINIT 帧，"
-            "检测到后自动回 ZRINIT 并进入接收状态。发送端点击“启动 Zmodem 上传”即可，"
-            "双方都不需要输入命令行。把文件直接拖到窗口里，可以先选协议再发送。"
+            "以及 DPUART 的 START 帧；检测到后自动进入对应接收状态。"
+            "发送端发起 ZMODEM/DPUART 上传即可，双方都不需要输入命令行。"
+            "把文件直接拖到窗口里，可以先选协议再发送。"
         )
         hint.setWordWrap(True)
         hint.setObjectName("hint")
@@ -1218,7 +1221,7 @@ class HelpDialog(QDialog):
             </ol>
             <h3>ZMODEM 上传（无需命令行）</h3>
             <ol>
-              <li>接收端：保持终端打开，确认“工具 → 选项 → 自动接收 ZMODEM”已勾选。</li>
+              <li>接收端：保持终端打开，确认“工具 → 选项 → 接收”里的“自动接收 ZMODEM / DPUART”已勾选。</li>
               <li>发送端：把文件加入“ZMODEM 上传列表”，勾选要发送的项，点击“开始上传”；
                   只想保存列表和勾选就点“确定”。列表顺序、移出与勾选都会保存，下次打开与上次一致。</li>
               <li>接收端会自动检测并弹出接收进度，文件保存到设置的接收目录。</li>
@@ -1226,10 +1229,11 @@ class HelpDialog(QDialog):
             <p>如果对端是 Linux shell：在“ZMODEM 上传列表”的“远端启动命令”中填 <code>rz -y</code>，
             程序会先自动发送该命令再开始。</p>
             <h3>DPUART（可暂停、断线续传）</h3>
-            <p>接收端先点“传输 → 接收 DPUART…”，发送端再点“传输 → 发送 DPUART…”或打开
-            “DPUART 上传列表…”。DPUART 是本软件的自定义协议：每个数据包带 CRC32，整文件再校验
-            SHA-256，校验失败会自动重发。发送包大小在“工具 → 选项 → DPUART”设置，可选 128 字节到
-            16 KB。发送列表支持多文件，接收端只需启动一次接收，发送端会按列表顺序逐个发送。</p>
+            <p>发送端点“传输 → 发送 DPUART…”或打开“DPUART 上传列表…”。接收端保持终端空闲并开启
+            自动接收即可自动检测 DPUART 请求，也可以手动点“传输 → 接收 DPUART…”。DPUART 是本软件的
+            自定义协议：每个数据包带 CRC32，整文件再校验 SHA-256，校验失败会自动重发。发送包大小在
+            “工具 → 选项 → DPUART”设置，可选 128 字节到 16 KB。发送列表支持多文件，接收端只需启动
+            一次接收，发送端会按列表顺序逐个发送。</p>
             <p>暂停：在发送端进度窗口点“暂停”，等接收方确认后状态会提示可以断开串口；
             这时关闭串口或拔掉 USB 线都不会中断传输。重新连接串口后点“继续”，程序会发送
             继续帧，接收方回确认帧，然后从已确认的位置接着传。接收端不需要点“继续”。
@@ -1250,7 +1254,7 @@ class HelpDialog(QDialog):
             <p>接收端先点“接收 Xmodem/Ymodem”，发送端再点“发送 Xmodem/Ymodem”。
             XMODEM 不携带文件名；YMODEM 支持多文件与文件名。</p>
             <h3>拖放传输</h3>
-            <p>把文件拖到窗口里，会弹出“选择协议”窗口：选 ZMODEM / YMODEM / XMODEM /
+            <p>把文件拖到窗口里，会弹出“选择协议”窗口：选 ZMODEM / DPUART / YMODEM / XMODEM /
             Kermit / 二进制 / 文本，再点“开始传输”；点“取消”不会发送任何数据。</p>
             <h3>接收目录</h3>
             <p>所有接收协议都保存到“工具 → 选项 → 接收 → 默认接收目录”，

@@ -30,6 +30,7 @@ from serialtransfer.core.protocols.dpuart import (
     DpuartSender,
     decode_frame,
     encode_frame,
+    find_dpuart_request,
 )
 from tests.tmpdir import make_temp_dir, remove_temp_dir
 from tests.tutil import run_pair, sha256
@@ -235,6 +236,20 @@ class TestDpuartFrames(unittest.TestCase):
         wire[len(wire) // 2] ^= 0x01
         with self.assertRaises(DpuartFrameError):
             decode_frame(bytes(wire[1:-1]))
+
+    def test_find_start_request(self):
+        wire = encode_frame(
+            F_START, 0x1234, seq=512, value=4,
+            payload=b"a.bin\0" + b"0" * 64,
+        )
+        data = b"noise" + wire + b"tail"
+        self.assertEqual(find_dpuart_request(data), 5)
+        self.assertIsNone(find_dpuart_request(b"noise"))
+        # 只有完整且 CRC 正确的 START 帧才算请求
+        self.assertIsNone(find_dpuart_request(wire[:-1]))
+        self.assertIsNone(find_dpuart_request(wire[:-3]))
+        data_frame = encode_frame(F_DATA, 0x1234, seq=1, value=0, payload=b"x")
+        self.assertIsNone(find_dpuart_request(data_frame))
 
     def test_stream_parser_multiple_frames(self):
         wire = (

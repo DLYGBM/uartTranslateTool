@@ -153,7 +153,7 @@ class QuickSendDock(QDockWidget):
     def _update_protocol_hint(self) -> None:
         if self.current_protocol() == "dpuart":
             self.start_button.setToolTip(
-                "立即发送勾选的文件（对端需要先点“接收 DPUART…”）"
+                "立即发送勾选的文件（对端开启自动接收或已点“接收 DPUART…”）"
             )
             self.more_button.setToolTip(
                 "打开 DPUART 上传列表（管理多个文件与勾选）"

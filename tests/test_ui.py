@@ -27,7 +27,12 @@ from serialtransfer.core.common import (
     format_transfer_summary,
 )
 from serialtransfer.core.protocols.base import TransferSession
-from serialtransfer.core.protocols.dpuart import DpuartReceiver, DpuartSender
+from serialtransfer.core.protocols.dpuart import (
+    F_START,
+    DpuartReceiver,
+    DpuartSender,
+    encode_frame,
+)
 from serialtransfer.core.protocols.kermit import KermitReceiver
 from serialtransfer.core.protocols.ymodem import YmodemReceiver
 from serialtransfer.core.protocols.zmodem import ZmodemReceiver
@@ -562,6 +567,59 @@ class TestUI(unittest.TestCase):
             window.quick_dock.set_files(paths, unchecked)
             window._save_settings()
             remove_temp_dir(temp)
+
+    def test_poll_serial_auto_detects_dpuart_start(self):
+        """空闲终端收到 DPUART START 帧时自动进入 DPUART 接收，不打印乱码。"""
+        window = self.window
+        wire = encode_frame(
+            F_START, 0x1357, seq=512, value=4,
+            payload=b"a.bin\0" + b"0" * 64,
+        )
+        data = b"hello" + wire
+
+        class FakeTransport:
+            is_open = True
+            error = None
+            session_active = False
+
+            def take_rx(self):
+                return data
+
+        saved_transport = window.transport
+        saved_busy = window._busy
+        saved_tail = window._sniff_tail
+        saved_auto = window.options.get("auto_receive")
+        saved_start = window._start_dpuart_receive
+        saved_message = window.terminal.append_message
+        saved_bytes = window.terminal.append_bytes
+        calls = []
+        shown = []
+        try:
+            window.transport = FakeTransport()
+            window._busy = False
+            window._sniff_tail = b""
+            window.options["auto_receive"] = True
+            window._start_dpuart_receive = (
+                lambda auto=False, prebuffer=b"", directory=None:
+                calls.append((auto, prebuffer))
+            )
+            window.terminal.append_message = lambda *args, **kwargs: None
+            window.terminal.append_bytes = lambda data, *args, **kwargs: shown.append(data)
+            window._poll_serial()
+            self.assertEqual(len(calls), 1)
+            auto, prebuffer = calls[0]
+            self.assertTrue(auto)
+            self.assertEqual(prebuffer, wire)
+            self.assertEqual(b"".join(shown), b"hello")
+        finally:
+            window.transport = saved_transport
+            window._busy = saved_busy
+            window._sniff_tail = saved_tail
+            if saved_auto is not None:
+                window.options["auto_receive"] = saved_auto
+            window._start_dpuart_receive = saved_start
+            window.terminal.append_message = saved_message
+            window.terminal.append_bytes = saved_bytes
 
     def test_quick_send_dispatches_selected_protocol(self):
         temp = make_temp_dir()

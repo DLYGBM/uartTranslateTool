@@ -200,6 +200,33 @@ class DpuartFrameIO:
                 time.sleep(min(0.01, remaining))
 
 
+def find_dpuart_request(data: bytes) -> Optional[int]:
+    """在终端字节流中查找完整的 DPUART START 帧。
+
+    返回该帧起始 0x7E 在 ``data`` 中的偏移；没有找到则返回 None。
+    只识别类型为 START 且 CRC32 校验通过的帧，避免把普通二进制数据显示
+    误当成自动接收请求。
+    """
+    pos = 0
+    flag = bytes((FRAME_FLAG,))
+    while True:
+        start = data.find(flag, pos)
+        if start < 0:
+            return None
+        end = data.find(flag, start + 1)
+        if end < 0:
+            return None
+        segment = data[start + 1:end]
+        if segment:
+            try:
+                frame = decode_frame(segment)
+            except DpuartFrameError:
+                frame = None
+            if frame is not None and frame.ftype == F_START:
+                return start
+        pos = start + 1
+
+
 def _sha256_file(path: str) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as fh:
@@ -423,7 +450,7 @@ class DpuartSender(TransferSession):
                 raise TransferError(_error_text(frame))
         raise TransferTimeout(
             "等待 DPUART 接收方就绪超时。\n"
-            "请先在对端点击“接收 DPUART…”，再开始发送。"
+            "请确认对端已连接并开启自动接收，或在“传输”菜单点“接收 DPUART…”。"
         )
 
     # ------------------------------------------------------------------

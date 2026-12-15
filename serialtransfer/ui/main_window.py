@@ -26,7 +26,11 @@ from PyQt6.QtWidgets import (
 from .. import __app_name__, __version__
 from ..core.common import TransferResult, format_transfer_summary, human_size
 from ..core.protocols.ascii import AsciiSender, BinarySender, RawReceiver
-from ..core.protocols.dpuart import DpuartReceiver, DpuartSender
+from ..core.protocols.dpuart import (
+    DpuartReceiver,
+    DpuartSender,
+    find_dpuart_request,
+)
 from ..core.protocols.kermit import KermitReceiver, KermitSender
 from ..core.protocols.xmodem import XmodemReceiver, XmodemSender
 from ..core.protocols.ymodem import YmodemReceiver, YmodemSender
@@ -635,7 +639,7 @@ class MainWindow(QMainWindow):
             self._disconnect()
 
     # ------------------------------------------------------------------
-    # 串口轮询：终端显示 + 自动接收 ZMODEM
+    # 串口轮询：终端显示 + 自动接收 ZMODEM / DPUART
     # ------------------------------------------------------------------
     def _poll_serial(self) -> None:
         if not self.transport.is_open:
@@ -653,18 +657,33 @@ class MainWindow(QMainWindow):
             return
         if self.options.get("auto_receive", True):
             combined = self._sniff_tail + data
-            found = find_zmodem_request(combined)
-            if found is not None:
-                start_abs, htype = found
+            dp_start = find_dpuart_request(combined)
+            zm_found = find_zmodem_request(combined)
+            start_abs: Optional[int] = None
+            kind = ""
+            if dp_start is not None:
+                start_abs = dp_start
+                kind = "dpuart"
+            if zm_found is not None:
+                zm_start = zm_found[0]
+                if start_abs is None or zm_start < start_abs:
+                    start_abs = zm_start
+                    kind = "zmodem"
+            if start_abs is not None:
                 display_end = max(0, start_abs - len(self._sniff_tail))
                 if display_end:
                     self.terminal.append_bytes(data[:display_end])
                 prebuffer = combined[start_abs:]
                 self._sniff_tail = b""
-                self.terminal.append_message("检测到 ZMODEM 请求，自动接收…", "#3B82F6")
-                self._start_zmodem_receive(auto=True, prebuffer=prebuffer)
+                if kind == "dpuart":
+                    self.terminal.append_message("检测到 DPUART 请求，自动接收…", "#3B82F6")
+                    self._start_dpuart_receive(auto=True, prebuffer=prebuffer)
+                else:
+                    self.terminal.append_message("检测到 ZMODEM 请求，自动接收…", "#3B82F6")
+                    self._start_zmodem_receive(auto=True, prebuffer=prebuffer)
                 return
-            self._sniff_tail = combined[-128:]
+            # DPUART 的 START 帧可能跨多次串口读取，保留足够长的尾部
+            self._sniff_tail = combined[-4096:]
             self.terminal.append_bytes(data)
             return
         self._sniff_tail = b""
@@ -999,16 +1018,25 @@ class MainWindow(QMainWindow):
     def _recv_dpuart(self) -> None:
         if not self._require_connection():
             return
-        directory = self._receive_dir("DPUART 接收")
-        if not directory:
+        self._start_dpuart_receive(auto=False)
+
+    def _start_dpuart_receive(
+        self, auto: bool = False, prebuffer: bytes = b"", directory: Optional[str] = None
+    ) -> None:
+        if self._busy:
             return
+        if directory is None:
+            directory = self._receive_dir("DPUART 接收")
+            if not directory:
+                return
         session = DpuartReceiver(
             self.transport,
             directory,
             overwrite=bool(self.options.get("overwrite", False)),
             start_timeout=600.0,
         )
-        self._start_session(session, "DPUART 接收", destination=directory)
+        title = "DPUART 接收（自动）" if auto else "DPUART 接收"
+        self._start_session(session, title, prebuffer=prebuffer, destination=directory)
 
     def _recv_zmodem(self) -> None:
         if not self._require_connection():
