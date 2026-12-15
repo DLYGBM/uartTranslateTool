@@ -183,6 +183,7 @@ class KermitPacketIO:
 
 class KermitSender(TransferSession):
     name = "Kermit 发送"
+    supports_pause = True
 
     def __init__(
         self,
@@ -193,6 +194,8 @@ class KermitSender(TransferSession):
     ) -> None:
         super().__init__(stream, progress, cancel)
         self.paths = [p for p in paths if os.path.isfile(p)]
+        self._last_data_packet: Optional[bytes] = None
+        self._pause_keepalive_at: Optional[float] = None
         if not self.paths:
             raise TransferError("没有可发送的文件")
 
@@ -225,6 +228,10 @@ class KermitSender(TransferSession):
                         seq = (seq + 1) & 0x3F
                         sent_total += len(chunk)
                         reporter.update(sent_total, "发送中")
+                        # 数据包确认后才响应暂停；Kermit 接收端超时不重发请求时，
+                        # 需要主动重发最后一个数据包保活。
+                        self._wait_if_paused(lambda: self._pause_tick(io))
+                        self._pause_keepalive_at = None
                 self._send_expect_ack(io, seq, "Z", b"")
                 seq = (seq + 1) & 0x3F
             self._send_expect_ack(io, seq, "B", b"")
@@ -252,6 +259,8 @@ class KermitSender(TransferSession):
                 if not valid:
                     continue
                 if rtype == "Y" and rseq == seq:
+                    if ptype == "D":
+                        self._last_data_packet = packet
                     return
                 if rtype == "N":
                     last_error = "对端 NAK"
@@ -262,6 +271,24 @@ class KermitSender(TransferSession):
                     continue
             time.sleep(0.2)
         raise TransferTimeout(f"Kermit {ptype} 包发送失败（{last_error}）")
+
+    def _pause_tick(self, io: KermitPacketIO) -> None:
+        """暂停时排空对端应答，并定期重发最后一个数据包。"""
+        while True:
+            result = io.read_packet(0.02)
+            if result is None:
+                break
+            _seq, rtype, rdata, valid = result
+            if valid and rtype == "E":
+                raise TransferError(f"对端错误：{rdata.decode('utf-8', 'replace')}")
+        if self._last_data_packet is None:
+            return
+        now = time.monotonic()
+        if self._pause_keepalive_at is None:
+            self._pause_keepalive_at = now
+        if now - self._pause_keepalive_at >= self.pause_keepalive_interval:
+            io.send(self._last_data_packet)
+            self._pause_keepalive_at = time.monotonic()
 
     @staticmethod
     def _read_chunk(fh) -> bytes:

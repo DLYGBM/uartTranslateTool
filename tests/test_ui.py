@@ -2,6 +2,7 @@
 
 import os
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -154,6 +155,69 @@ class TestUI(unittest.TestCase):
         self.assertIn("用时 4.0 秒", dialog.eta_label.text())
         self.assertIn("平均", dialog.eta_label.text())
         dialog.close()
+
+    def test_transfer_dialog_pause_button(self):
+        class Pausable(TransferSession):
+            supports_pause = True
+
+            def run(self):
+                return TransferResult([], 0, "完成")
+
+        session = Pausable(None)
+        worker = TransferWorker(session)
+        dialog = TransferDialog("上传")
+        dialog.bind(worker)
+        self.assertFalse(dialog.pause_button.isHidden())
+        self.assertTrue(dialog.pause_button.isEnabled())
+
+        dialog.pause_button.click()
+        self.assertTrue(session.paused)
+        self.assertTrue(dialog.paused)
+        self.assertEqual(dialog.pause_button.text(), "继续")
+        self.assertIn("已暂停", dialog.status_label.text())
+
+        dialog.pause_button.click()
+        self.assertFalse(session.paused)
+        self.assertFalse(dialog.paused)
+        self.assertEqual(dialog.pause_button.text(), "暂停")
+        dialog._finish()
+        dialog.close()
+
+    def test_receive_dialog_has_no_pause_button(self):
+        class NotPausable(TransferSession):
+            def run(self):
+                return TransferResult([], 0, "完成")
+
+        dialog = TransferDialog("接收")
+        dialog.bind(TransferWorker(NotPausable(None)))
+        self.assertTrue(dialog.pause_button.isHidden())
+        self.assertFalse(dialog.pause_button.isEnabled())
+        dialog._finish()
+        dialog.close()
+
+    def test_worker_excludes_pause_time(self):
+        class Waiting(TransferSession):
+            supports_pause = True
+
+            def run(self):
+                self._wait_if_paused()
+                return TransferResult([], 0, "完成")
+
+        session = Waiting(None)
+        session.request_pause()
+        timer = threading.Timer(0.25, session.request_resume)
+        timer.start()
+        worker = TransferWorker(session)
+        results = []
+        worker.succeeded.connect(results.append)
+        started = time.monotonic()
+        worker.run()
+        wall = time.monotonic() - started
+        timer.join()
+        self.assertEqual(len(results), 1)
+        self.assertGreaterEqual(wall, 0.2)
+        self.assertLess(results[0].duration, 0.1)
+        self.assertGreaterEqual(session.paused_seconds, 0.2)
 
     def test_serial_settings(self):
         dialog = SerialSettingsDialog(SerialConfig(port="COM1", baudrate=115200))

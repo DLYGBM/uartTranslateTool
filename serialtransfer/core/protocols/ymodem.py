@@ -25,7 +25,19 @@ from ..common import (
     unique_path,
 )
 from .base import TransferSession
-from .xmodem import ACK, CAN, CRC_REQ, EOT, NAK, SOH, SUB, MAX_RETRIES, BLOCK_TIMEOUT
+from .xmodem import (
+    ACK,
+    CAN,
+    CRC_REQ,
+    EOT,
+    NAK,
+    SOH,
+    SUB,
+    MAX_RETRIES,
+    BLOCK_TIMEOUT,
+    drain_control_bytes,
+    pause_keepalive_packet,
+)
 
 
 def _make_packet(block_no: int, data: bytes) -> bytes:
@@ -70,6 +82,7 @@ def _wait_char(stream: ByteStream, wanted: int, timeout: float, cancel: threadin
 
 class YmodemSender(TransferSession):
     name = "YMODEM 发送"
+    supports_pause = True
 
     def __init__(
         self,
@@ -82,6 +95,8 @@ class YmodemSender(TransferSession):
         super().__init__(stream, progress, cancel)
         self.paths = [p for p in paths if os.path.isfile(p)]
         self.start_timeout = start_timeout
+        self._last_packet: Optional[bytes] = None
+        self._pause_keepalive_at: Optional[float] = None
         if not self.paths:
             raise TransferError("没有可发送的文件")
 
@@ -148,9 +163,15 @@ class YmodemSender(TransferSession):
                     chunk += bytes([SUB]) * (1024 - len(chunk))
                 packet = _make_packet(block_no, chunk)
                 self._send_data_block(packet, block_no)
+                self._last_packet = packet
                 sent = min(size, sent + 1024)
                 reporter.update(base + sent, "发送中")
                 block_no = (block_no + 1) & 0xFF
+                # 一个数据块确认后才响应暂停；对端等待下一块时重发 NAK/C，
+                # 暂停期间用重复数据块应答，保持会话不断。
+                self._pause_keepalive_at = None
+                if self._wait_if_paused(self._pause_tick):
+                    drain_control_bytes(self.stream, self.cancel)
         for attempt in range(1, MAX_RETRIES + 1):
             self._check_cancel()
             self.stream.write(bytes([EOT]))
@@ -176,6 +197,17 @@ class YmodemSender(TransferSession):
                 pass
             if attempt == MAX_RETRIES:
                 raise TransferError(f"数据块 {block_no} 重试失败")
+
+    def _pause_tick(self) -> None:
+        if self._last_packet is None:
+            return
+        self._pause_keepalive_at = pause_keepalive_packet(
+            self.stream,
+            self._last_packet,
+            self._pause_keepalive_at,
+            self.pause_keepalive_interval,
+            self.cancel,
+        )
 
 
 class YmodemReceiver(TransferSession):

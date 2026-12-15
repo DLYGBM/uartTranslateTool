@@ -369,6 +369,7 @@ class ZmodemSender(TransferSession):
     """
 
     name = "ZMODEM 发送"
+    supports_pause = True
 
     def __init__(
         self,
@@ -531,6 +532,52 @@ class ZmodemSender(TransferSession):
                 stalls = 0
             position = max(0, min(new_position, size))
             reporter.update(base + position, "发送中")
+            # 在一批数据被确认后检查暂停。ZMODEM 接收端超时后会一直重试并
+            # 消耗重试次数，所以暂停期间按间隔只放行 1 个字节：对端会把它
+            # 当作正常数据确认并重置重试计数，进度条基本不动。
+            pause_state = {"pending": None, "next": None}
+
+            def pause_keepalive() -> None:
+                nonlocal position
+                while True:
+                    header = io.read_header(0.02)
+                    if header is None:
+                        break
+                    if header.htype in (ZABORT, ZFERR, ZCAN):
+                        raise TransferError("接收方中止了传输")
+                    if header.htype in (ZSKIP, ZFIN):
+                        raise TransferError("接收方在暂停期间结束了传输")
+                    if header.htype == ZACK:
+                        ack = _from_u32(header.hdr)
+                        if position < ack <= size:
+                            position = ack
+                        if pause_state["pending"] is not None and ack >= pause_state["pending"]:
+                            pause_state["pending"] = None
+                    elif header.htype in (ZRPOS, ZNAK):
+                        if header.htype == ZRPOS:
+                            pos = _from_u32(header.hdr)
+                            if pos <= size:
+                                position = pos
+                        pause_state["pending"] = None
+                now = time.monotonic()
+                if pause_state["next"] is None:
+                    pause_state["next"] = now
+                if (
+                    pause_state["pending"] is None
+                    and position < size
+                    and now - pause_state["next"] >= self.pause_keepalive_interval
+                ):
+                    chunk = self._read_at(path, position, 1)
+                    if chunk:
+                        frame, _used = self._build_data_frame(position, chunk, escape_controls)
+                        self._write_frame(frame)
+                        pause_state["pending"] = position + len(chunk)
+                        pause_state["next"] = now
+
+            paused_at = position
+            self._wait_if_paused(pause_keepalive)
+            if position > paused_at:
+                stalls = 0
 
         # 文件结束
         while True:

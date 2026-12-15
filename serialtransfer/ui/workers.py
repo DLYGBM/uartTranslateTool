@@ -32,17 +32,28 @@ class TransferWorker(QThread):
         try:
             result = self.session.run()
         except TransferCancelled:
-            self.duration = time.monotonic() - started
+            self.duration = self._elapsed(started)
             self.cancelled.emit()
         except Exception as exc:  # noqa: BLE001 - 展示给用户
-            self.duration = time.monotonic() - started
+            self.duration = self._elapsed(started)
             detail = str(exc) or exc.__class__.__name__
             self.failed.emit(f"{detail}（用时 {format_duration(self.duration)}）")
         else:
-            self.duration = time.monotonic() - started
+            self.duration = self._elapsed(started)
             # 让界面统计“用时 / 平均速率”，各协议无需各自实现
             result.duration = self.duration
             self.succeeded.emit(result)
 
+    def _elapsed(self, started: float) -> float:
+        """实际传输耗时，扣除用户暂停的时间（平均速率不因暂停变慢）。"""
+        paused = getattr(self.session, "paused_seconds", 0.0)
+        return max(0.0, time.monotonic() - started - paused)
+
     def cancel(self) -> None:
         self.session.request_cancel()
+
+    def pause(self) -> bool:
+        return self.session.request_pause()
+
+    def resume(self) -> None:
+        self.session.request_resume()

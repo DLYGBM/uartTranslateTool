@@ -199,6 +199,7 @@ class TransferDialog(QDialog):
         self.worker = None
         self.running = False
         self._saw_result = False
+        self.paused = False
         self.destination = destination
 
         layout = QVBoxLayout(self)
@@ -261,6 +262,14 @@ class TransferDialog(QDialog):
 
         button_row = QHBoxLayout()
         button_row.addStretch(1)
+        self.pause_button = QPushButton("暂停")
+        self.pause_button.setToolTip(
+            "暂停后传输停在当前数据块，对端重试时自动应答；"
+            "点“继续”从当前位置接着传。接收方向由对端发送，暂不支持暂停。"
+        )
+        self.pause_button.setVisible(False)
+        self.pause_button.clicked.connect(self._toggle_pause)
+        button_row.addWidget(self.pause_button)
         self.button = QPushButton("取消")
         self.button.setObjectName("danger")
         self.button.clicked.connect(self._cancel_or_close)
@@ -279,6 +288,11 @@ class TransferDialog(QDialog):
         self.change_dir_button.setVisible(mutable and bool(self.destination))
         self.change_dir_button.setEnabled(mutable and bool(self.destination))
         self.open_dir_button.setEnabled(bool(self.destination))
+        pausable = bool(getattr(session, "supports_pause", False))
+        self.paused = False
+        self.pause_button.setVisible(pausable)
+        self.pause_button.setEnabled(pausable)
+        self.pause_button.setText("暂停")
 
     def start(self) -> None:
         self.show()
@@ -286,6 +300,8 @@ class TransferDialog(QDialog):
         self.activateWindow()
 
     def _on_progress(self, progress: Progress) -> None:
+        if self.paused:
+            return
         if progress.filename and progress.filename != self.file_label.text():
             suffix = ""
             if progress.count > 1:
@@ -387,13 +403,30 @@ class TransferDialog(QDialog):
 
     def _finish(self) -> None:
         self.running = False
+        self.paused = False
         self._saw_result = True
+        self.pause_button.setEnabled(False)
+        self.pause_button.setVisible(False)
         self.button.setEnabled(True)
         self.button.style().unpolish(self.button)
         self.button.style().polish(self.button)
 
+    def _toggle_pause(self) -> None:
+        if not self.running or self.worker is None:
+            return
+        if self.paused:
+            self.worker.resume()
+            self.paused = False
+            self.pause_button.setText("暂停")
+            self.status_label.setText("继续传输…")
+        elif self.worker.pause():
+            self.paused = True
+            self.pause_button.setText("继续")
+            self.status_label.setText("已暂停（正在等待当前数据块完成）")
+
     def _cancel_or_close(self) -> None:
         if self.running:
+            self.pause_button.setEnabled(False)
             self.button.setEnabled(False)
             self.button.setText("正在取消…")
             self.status_label.setText("正在取消，请稍候…")
@@ -1121,6 +1154,12 @@ class HelpDialog(QDialog):
             不需要每次走“传输”菜单。面板和“Zmodem 上传列表…”共用同一份列表与勾选状态，
             改动会立即保存。点“更多…”打开完整列表（可填远端启动命令）。
             面板可用“窗口 → 显示快速发送面板”（Ctrl+Shift+L）显示或隐藏，右上角 × 也能关掉。</p>
+            <h3>暂停 / 继续</h3>
+            <p>发送（上传）时进度窗口里有“暂停”按钮，点一下变成“继续”。暂停会在当前
+            数据块/数据段传完后生效，继续后从当前位置接着传，不会从头重来；暂停时间
+            不计入“用时”和平均速率。为了让对端在暂停期间不超时，程序会自动应答对方的
+            重发请求并保活（ZMODEM 每几秒仅放行 1 个字节），所以暂停时进度条基本不动
+            但可能缓慢前进。接收方向由对端决定何时发送，暂不支持暂停。</p>
             <h3>XMODEM / YMODEM</h3>
             <p>接收端先点“接收 Xmodem/Ymodem”，发送端再点“发送 Xmodem/Ymodem”。
             XMODEM 不携带文件名；YMODEM 支持多文件与文件名。</p>

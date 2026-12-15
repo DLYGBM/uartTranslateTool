@@ -35,6 +35,7 @@ class AsciiSender(TransferSession):
     """把文本文件按可选换行转换与节奏发送到串口。"""
 
     name = "ASCII 发送"
+    supports_pause = True
 
     def __init__(
         self,
@@ -62,6 +63,7 @@ class AsciiSender(TransferSession):
         sent = 0
         for start in range(0, len(data), chunk_size):
             self._check_cancel()
+            self._wait_if_paused()
             chunk = data[start:start + chunk_size]
             self.stream.write(chunk)
             sent += len(chunk)
@@ -78,6 +80,7 @@ class BinarySender(TransferSession):
     """原样发送文件，不做任何转换。"""
 
     name = "二进制发送"
+    supports_pause = True
 
     def __init__(
         self,
@@ -99,6 +102,7 @@ class BinarySender(TransferSession):
         with open(self.path, "rb") as fh:
             while True:
                 self._check_cancel()
+                self._wait_if_paused()
                 chunk = fh.read(4096)
                 if not chunk:
                     break

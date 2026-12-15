@@ -70,10 +70,65 @@ def _cancel_line(stream: ByteStream, count: int = 5) -> None:
         pass
 
 
+def pause_keepalive_packet(
+    stream: ByteStream,
+    packet: bytes,
+    last_sent: Optional[float],
+    interval: float,
+    cancel: threading.Event,
+) -> float:
+    """暂停期间给 XMODEM/YMODEM 对端保活。
+
+    先排空对端的 NAK/ACK 等单字节应答（避免继续后读到过期的 NAK），
+    再按间隔重发最后一次已确认的数据包。对端收到重复包只会重新确认，
+    不会重复写入，因此进度保持在暂停点。返回最近一次保活的时间。
+    """
+    now = time.monotonic()
+    if last_sent is None:
+        last_sent = now
+    while True:
+        value = read_byte(stream, 0.02, cancel)
+        if value is None:
+            break
+        if value == CAN:
+            raise TransferCancelled("接收方取消了传输")
+    if now - last_sent >= interval:
+        stream.write(packet)
+        last_sent = time.monotonic()
+    return last_sent
+
+
+def drain_control_bytes(
+    stream: ByteStream,
+    cancel: threading.Event,
+    quiet: float = 0.15,
+    limit: float = 1.0,
+) -> None:
+    """继续传输前吃掉暂停期间排队/在途的单字节应答。
+
+    XMODEM/YMODEM 的 ACK 不带块号，若把暂停时重发旧块产生的 ACK 当成
+    下一块的 ACK，就会跳块导致对端报块序号错误。这里等到空闲一小段
+    时间再继续。
+    """
+    started = time.monotonic()
+    deadline = started + quiet
+    while True:
+        now = time.monotonic()
+        if now >= deadline or now - started >= limit:
+            return
+        value = read_byte(stream, min(0.02, max(0.0, deadline - now)), cancel)
+        if value is None:
+            continue
+        if value == CAN:
+            raise TransferCancelled("接收方取消了传输")
+        deadline = time.monotonic() + quiet
+
+
 class XmodemSender(TransferSession):
     """发送单个文件。默认 128 字节块；1K 模式使用 STX。"""
 
     name = "XMODEM 发送"
+    supports_pause = True
 
     def __init__(
         self,
@@ -90,6 +145,8 @@ class XmodemSender(TransferSession):
         self.block_size = 1024 if int(block_size) >= 1024 else 128
         self.use_crc = use_crc
         self.start_timeout = start_timeout
+        self._last_packet: Optional[bytes] = None
+        self._pause_keepalive_at: Optional[float] = None
 
     def run(self) -> TransferResult:
         try:
@@ -118,10 +175,16 @@ class XmodemSender(TransferSession):
                     chunk += bytes([SUB]) * (self.block_size - len(chunk))
                 packet = _packet(block_no, chunk, use_crc)
                 self._send_block(packet, block_no)
+                self._last_packet = packet
                 sent += min(self.block_size, max(0, size - sent))
                 sent = min(sent, size)
                 reporter.update(sent, "发送中")
                 block_no = (block_no + 1) & 0xFF
+                # 在一个数据块被确认后检查暂停；对端等待下一块时会重发 NAK，
+                # 暂停期间用重复包应答，保持会话不断。
+                self._pause_keepalive_at = None
+                if self._wait_if_paused(self._pause_tick):
+                    drain_control_bytes(self.stream, self.cancel)
         self._send_eot()
         reporter.update(size, "完成", force=True)
         return TransferResult([self.path], size, f"XMODEM 发送完成：{human_size(size)}")
@@ -184,6 +247,17 @@ class XmodemSender(TransferSession):
                         break
                 return "CANCEL"
         raise TransferTimeout("等待接收方 ACK 超时")
+
+    def _pause_tick(self) -> None:
+        if self._last_packet is None:
+            return
+        self._pause_keepalive_at = pause_keepalive_packet(
+            self.stream,
+            self._last_packet,
+            self._pause_keepalive_at,
+            self.pause_keepalive_interval,
+            self.cancel,
+        )
 
     def _send_eot(self) -> None:
         for attempt in range(1, MAX_RETRIES + 1):
