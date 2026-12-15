@@ -537,28 +537,31 @@ class ZmodemSender(TransferSession):
             # 当作正常数据确认并重置重试计数，进度条基本不动。
             pause_state = {"pending": None, "next": None}
 
-            def pause_keepalive() -> None:
+            def handle_pause_header(header) -> None:
                 nonlocal position
+                if header.htype in (ZABORT, ZFERR, ZCAN):
+                    raise TransferError("接收方中止了传输")
+                if header.htype in (ZSKIP, ZFIN):
+                    raise TransferError("接收方在暂停期间结束了传输")
+                if header.htype == ZACK:
+                    ack = _from_u32(header.hdr)
+                    if position < ack <= size:
+                        position = ack
+                    if pause_state["pending"] is not None and ack >= pause_state["pending"]:
+                        pause_state["pending"] = None
+                elif header.htype in (ZRPOS, ZNAK):
+                    if header.htype == ZRPOS:
+                        pos = _from_u32(header.hdr)
+                        if pos <= size:
+                            position = pos
+                    pause_state["pending"] = None
+
+            def pause_keepalive() -> None:
                 while True:
                     header = io.read_header(0.02)
                     if header is None:
                         break
-                    if header.htype in (ZABORT, ZFERR, ZCAN):
-                        raise TransferError("接收方中止了传输")
-                    if header.htype in (ZSKIP, ZFIN):
-                        raise TransferError("接收方在暂停期间结束了传输")
-                    if header.htype == ZACK:
-                        ack = _from_u32(header.hdr)
-                        if position < ack <= size:
-                            position = ack
-                        if pause_state["pending"] is not None and ack >= pause_state["pending"]:
-                            pause_state["pending"] = None
-                    elif header.htype in (ZRPOS, ZNAK):
-                        if header.htype == ZRPOS:
-                            pos = _from_u32(header.hdr)
-                            if pos <= size:
-                                position = pos
-                        pause_state["pending"] = None
+                    handle_pause_header(header)
                 now = time.monotonic()
                 if pause_state["next"] is None:
                     pause_state["next"] = now
@@ -576,6 +579,19 @@ class ZmodemSender(TransferSession):
 
             paused_at = position
             self._wait_if_paused(pause_keepalive)
+            # 恢复时可能还有一个 1 字节保活帧的确认在路上。如果不先同步
+            # 偏移，主循环会从旧位置发整批数据，对端会连回多个 ZRPOS，
+            # 被误判成“连续要求重发同一数据段”。
+            if pause_state["pending"] is not None:
+                sync_deadline = time.monotonic() + min(self.ack_timeout, 1.0)
+                while (
+                    pause_state["pending"] is not None
+                    and time.monotonic() < sync_deadline
+                ):
+                    self._check_cancel()
+                    header = io.read_header(0.05)
+                    if header is not None:
+                        handle_pause_header(header)
             if position > paused_at:
                 stalls = 0
 
@@ -642,29 +658,50 @@ class ZmodemSender(TransferSession):
             self.stream.write(frame[offset:offset + 2048])
 
     def _wait_burst_ack(self, io: ZmodemIO, frames: int) -> Optional[int]:
-        """等待流水线里每一帧的 ACK，返回最后一个确认位置。"""
+        """等待流水线里的确认，返回可继续发送的位置。
+
+        收到 ZRPOS 时不能立刻返回：暂停后恢复时，对端上一批超时请求的
+        ZRPOS 可能还在路上，而本批数据的 ZACK 紧跟其后。如果见到第一个
+        ZRPOS 就重发，会重复触发重发甚至被误判成“连续要求重发同一数据段”。
+        这里在 ZRPOS 之后继续收一小段安静期，让在途的 ACK 落地，再根据
+        最靠后的确认/ZRPOS 决定从哪继续。
+        """
         latest: Optional[int] = None
+        zpos: Optional[int] = None
         acks = 0
+        quiet_until: Optional[float] = None
         # 一批最多 8 帧，正常几百毫秒内应全部确认；等 5 秒后
         # 仍未收齐就按已确认的位置继续，避免卡死。
         deadline = time.monotonic() + 5.0
         while acks < frames:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return latest
-            header = io.read_header(min(0.5, remaining))
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            if quiet_until is not None and now >= quiet_until:
+                break
+            timeout = min(0.5, deadline - now)
+            if quiet_until is not None:
+                timeout = min(timeout, max(0.01, quiet_until - now))
+            header = io.read_header(timeout)
             if header is None:
                 continue
             if header.htype == ZACK:
                 latest = _from_u32(header.hdr)
                 acks += 1
             elif header.htype == ZRPOS:
-                return _from_u32(header.hdr)
+                zpos = _from_u32(header.hdr)
+                quiet_until = time.monotonic() + 0.2
             elif header.htype == ZSKIP:
                 return -1
             elif header.htype in (ZABORT, ZFERR):
                 return -1
-        return latest
+            if quiet_until is not None:
+                quiet_until = time.monotonic() + 0.2
+        if zpos is None:
+            return latest
+        if latest is None:
+            return zpos
+        return max(latest, zpos)
 
     def _wait_data_ack(self, io: ZmodemIO, expected: int) -> Optional[int]:
         deadline = time.monotonic() + HEADER_TIMEOUT
