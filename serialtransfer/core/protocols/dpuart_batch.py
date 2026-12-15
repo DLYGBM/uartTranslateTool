@@ -970,6 +970,14 @@ class DpuartBatchSender(TransferSession):
                     job.sender.request_cancel()
             self._cond.notify_all()
         self._join_children()
+        # 从未启动的排队文件没有线程来更新状态，这里统一收尾，防止界面
+        # 在整批取消后仍显示“排队中”。
+        with self._cond:
+            for job in self._jobs.values():
+                if job.state not in _TERMINAL_STATES:
+                    job.state = "cancelled"
+            self._refresh_disconnect_safe_locked()
+            self._cond.notify_all()
 
     def _make_result(self) -> TransferResult:
         with self._cond:

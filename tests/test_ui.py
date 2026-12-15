@@ -49,7 +49,7 @@ from serialtransfer.ui.dialogs import (
     ZmodemUploadDialog,
 )
 from serialtransfer.ui.main_window import MainWindow
-from serialtransfer.ui.quick_send import QuickSendDock
+from serialtransfer.ui.quick_send import _PROGRESS_ROLE, QuickSendDock
 from serialtransfer.ui.terminal import TerminalView
 from serialtransfer.ui.workers import TransferWorker
 from tests.tmpdir import make_temp_dir, remove_temp_dir
@@ -669,7 +669,9 @@ class TestUI(unittest.TestCase):
             window.dpuart_unchecked_paths = []
             calls = []
             window._require_connection = lambda: True
-            window._start_dpuart = lambda paths: calls.append(("dpuart", list(paths)))
+            window._start_dpuart = lambda paths, **kwargs: calls.append(
+                ("dpuart", list(paths), kwargs.get("show_dialog", True))
+            )
             window._start_zmodem_send = lambda paths, command: calls.append(
                 ("zmodem", list(paths))
             )
@@ -678,7 +680,11 @@ class TestUI(unittest.TestCase):
             window.quick_protocol = "dpuart"
             window.quick_dock.set_files(window.dpuart_upload_paths[:], [])
             window._quick_send([str(dfile)])
-            self.assertEqual(calls[-1], ("dpuart", [str(dfile)]))
+            self.assertEqual(calls[-1], ("dpuart", [str(dfile)], False))
+
+            # 行内“发送”同样不弹进度窗口
+            window._quick_send_file(str(dfile))
+            self.assertEqual(calls[-1], ("dpuart", [str(dfile)], False))
 
             window.quick_dock.set_protocol("zmodem")
             window.quick_protocol = "zmodem"
@@ -826,9 +832,16 @@ class TestUI(unittest.TestCase):
             second = temp / "b.bin"
             second.write_bytes(b"b" * 10)
             window = self.window
-            saved_paths = window.upload_paths
-            saved_unchecked = window.unchecked_paths
+            saved = (
+                window.quick_protocol,
+                list(window.upload_paths),
+                list(window.unchecked_paths),
+                list(window.dpuart_upload_paths),
+                list(window.dpuart_unchecked_paths),
+            )
             try:
+                window.quick_protocol = "zmodem"
+                window.quick_dock.set_protocol("zmodem")
                 self.assertTrue(window.act_quick_send.isCheckable())
                 window._quick_state_changed([str(first), str(second)], [str(second)])
                 self.assertEqual(window.upload_paths, [str(first), str(second)])
@@ -846,9 +859,14 @@ class TestUI(unittest.TestCase):
                 window.quick_dock.setVisible(True)
                 self.assertTrue(window.act_quick_send.isChecked())
             finally:
-                window.upload_paths = saved_paths
-                window._remember_unchecked(saved_unchecked)
-                window.quick_dock.set_files(saved_paths, saved_unchecked)
+                window.quick_protocol = saved[0]
+                window.upload_paths = saved[1]
+                window.unchecked_paths = saved[2]
+                window.dpuart_upload_paths = saved[3]
+                window.dpuart_unchecked_paths = saved[4]
+                window.quick_dock.set_protocol(saved[0])
+                paths, unchecked = window._upload_fields(saved[0])
+                window.quick_dock.set_files(paths, unchecked)
                 window._save_settings()
         finally:
             remove_temp_dir(temp)
@@ -867,14 +885,25 @@ class TestUI(unittest.TestCase):
             dock.set_protocol("dpuart")
             dock.set_files([str(first), str(second), str(third)], [])
             dock.set_job_states({
-                file_key(str(first)): {"state": "active", "error": ""},
-                file_key(str(second)): {"state": "paused", "error": ""},
+                file_key(str(first)): {
+                    "state": "active", "error": "", "total": 100,
+                    "transferred": 50,
+                },
+                file_key(str(second)): {
+                    "state": "paused", "error": "", "total": 200,
+                    "transferred": 50,
+                },
             })
             dock.set_runtime_state(True, True, True)
 
             self.assertFalse(dock.list_widget.isColumnHidden(1))
             self.assertIn("发送中 1", dock.total_label.text())
             self.assertIn("已暂停 1", dock.total_label.text())
+            self.assertFalse(dock.stop_button.isHidden())
+            self.assertTrue(dock.stop_button.isEnabled())
+            self.assertFalse(dock.pause_all_button.isHidden())
+            self.assertTrue(dock.pause_all_button.isEnabled())
+            self.assertEqual(dock.pause_all_button.text(), "全部暂停")
             row_a = dock._row_actions[file_key(str(first))]
             row_b = dock._row_actions[file_key(str(second))]
             row_c = dock._row_actions[file_key(str(third))]
@@ -884,18 +913,73 @@ class TestUI(unittest.TestCase):
             self.assertFalse(row_b.send_button.isEnabled())
             self.assertTrue(row_b.pause_button.isEnabled())
             self.assertEqual(row_b.pause_button.text(), "继续")
+            # 列表行内的进度条数据
+            self.assertEqual(dock.progress_percent(str(first)), 50)
+            self.assertEqual(dock.progress_percent(str(second)), 25)
+            self.assertEqual(
+                dock.list_widget.topLevelItem(0).data(0, _PROGRESS_ROLE), 500
+            )
             # 不在队列里的文件可以单独点击发送
             self.assertTrue(row_c.send_button.isEnabled())
             self.assertFalse(row_c.pause_button.isEnabled())
 
+            stops = []
+            pause_alls = []
             pauses = []
             resumes = []
+            dock.stop_requested.connect(lambda: stops.append(True))
+            dock.pause_all_requested.connect(lambda: pause_alls.append(True))
             dock.file_pause_requested.connect(pauses.append)
             dock.file_resume_requested.connect(resumes.append)
+            dock.stop_button.click()
+            dock.pause_all_button.click()
             row_a.pause_button.click()
             row_b.pause_button.click()
+            self.assertEqual(stops, [True])
+            self.assertEqual(pause_alls, [True])
             self.assertEqual(pauses, [str(first)])
             self.assertEqual(resumes, [str(second)])
+
+            dock.set_dpuart_paused(True)
+            self.assertEqual(dock.pause_all_button.text(), "全部继续")
+            dock.set_dpuart_paused(False)
+            self.assertEqual(dock.pause_all_button.text(), "全部暂停")
+            # 进度窗口存在时，整批控制由窗口负责，列表底栏不重复显示
+            dock.set_dialog_open(True)
+            self.assertTrue(dock.pause_all_button.isHidden())
+            self.assertTrue(dock.stop_button.isHidden())
+            dock.set_dialog_open(False)
+            self.assertFalse(dock.pause_all_button.isHidden())
+
+            # 仅有进度变化、状态不变时也要刷新进度条
+            dock.set_job_states({
+                file_key(str(first)): {
+                    "state": "active", "error": "", "total": 100,
+                    "transferred": 75,
+                },
+                file_key(str(second)): {
+                    "state": "paused", "error": "", "total": 200,
+                    "transferred": 50,
+                },
+            })
+            self.assertEqual(dock.progress_percent(str(first)), 75)
+            self.assertEqual(
+                dock.list_widget.topLevelItem(0).data(0, _PROGRESS_ROLE), 750
+            )
+
+            # 批次结束后，完成状态保留；该行“发送”可重新发起
+            dock.set_runtime_state(True, False, False)
+            dock.set_job_states({
+                file_key(str(first)): {
+                    "state": "done", "error": "", "total": 100,
+                    "transferred": 100,
+                },
+            })
+            self.assertTrue(dock.stop_button.isHidden())
+            self.assertTrue(dock.pause_all_button.isHidden())
+            self.assertTrue(row_a.send_button.isEnabled())
+            self.assertEqual(dock.progress_percent(str(first)), 100)
+            self.assertIn("已完成 1", dock.total_label.text())
 
             dock.set_protocol("zmodem")
             self.assertTrue(dock.list_widget.isColumnHidden(1))
@@ -985,6 +1069,99 @@ class TestUI(unittest.TestCase):
             )
         finally:
             window._start_session = original_start
+            remove_temp_dir(temp)
+
+    def test_list_upload_does_not_show_progress_dialog(self):
+        """列表上传（show_dialog=False）不创建 TransferDialog。"""
+
+        class Dummy(TransferSession):
+            def run(self):
+                return TransferResult([], 0, "完成")
+
+        window = self.window
+        worker = mock.MagicMock()
+        transport = type("FakeTransport", (), {
+            "is_open": True,
+            "begin_session": lambda self, prebuffer=b"": None,
+            "end_session": lambda self: None,
+        })()
+        saved = (
+            window.worker, window._busy, window.transport,
+            window.transfer_dialog, window._session_count,
+            window.status_hint.text(),
+        )
+        try:
+            with (
+                mock.patch(
+                    "serialtransfer.ui.main_window.TransferWorker",
+                    return_value=worker,
+                ),
+                mock.patch(
+                    "serialtransfer.ui.main_window.TransferDialog"
+                ) as dialog_cls,
+                mock.patch.object(window, "_update_actions"),
+            ):
+                window.transport = transport
+                window.worker = None
+                window._busy = False
+                window.transfer_dialog = None
+                window._start_session(
+                    Dummy(None), "DPUART 发送", show_dialog=False
+                )
+                dialog_cls.assert_not_called()
+                worker.start.assert_called_once()
+        finally:
+            window.worker = saved[0]
+            window._busy = saved[1]
+            window.transport = saved[2]
+            window.transfer_dialog = saved[3]
+            window._session_count = saved[4]
+            window.status_hint.setText(saved[5])
+
+    def test_start_dpuart_upload_uses_list_without_dialog(self):
+        """菜单“启动 DPUART 上传”按列表上传处理，切到 DPUART 列表且不弹窗。"""
+        temp = make_temp_dir()
+        window = self.window
+        saved = (
+            window.quick_protocol,
+            list(window.upload_paths),
+            list(window.unchecked_paths),
+            list(window.dpuart_upload_paths),
+            list(window.dpuart_unchecked_paths),
+            window.quick_dock.isVisible(),
+        )
+        original_require = window._require_connection
+        original_start = window._start_dpuart
+        try:
+            path = temp / "menu_list.bin"
+            path.write_bytes(b"x" * 10)
+            window.dpuart_upload_paths = [str(path)]
+            window.dpuart_unchecked_paths = []
+            window.quick_protocol = "zmodem"
+            window.quick_dock.set_protocol("zmodem")
+            calls = []
+            window._require_connection = lambda: True
+            window._start_dpuart = (
+                lambda paths, show_dialog=True: calls.append(
+                    (list(paths), show_dialog)
+                )
+            )
+            window._start_dpuart_upload()
+            self.assertEqual(calls, [([str(path)], False)])
+            self.assertEqual(window.quick_dock.current_protocol(), "dpuart")
+        finally:
+            window._require_connection = original_require
+            window._start_dpuart = original_start
+            window.quick_protocol = saved[0]
+            window.upload_paths = saved[1]
+            window.unchecked_paths = saved[2]
+            window.dpuart_upload_paths = saved[3]
+            window.dpuart_unchecked_paths = saved[4]
+            window.quick_dock.set_protocol(saved[0])
+            paths, unchecked = window._upload_fields(saved[0])
+            window.quick_dock.set_files(paths, unchecked)
+            window.quick_dock.setVisible(saved[5])
+            window._save_settings()
             remove_temp_dir(temp)
 
     def test_options(self):

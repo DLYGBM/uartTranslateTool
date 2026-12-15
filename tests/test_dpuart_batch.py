@@ -11,7 +11,7 @@ BASE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE))
 sys.path.insert(0, str(BASE / "libs"))
 
-from serialtransfer.core.common import file_key
+from serialtransfer.core.common import TransferCancelled, file_key
 from serialtransfer.core.pipe import MemoryPipe
 from serialtransfer.core.protocols.dpuart import DpuartReceiver, DpuartSender
 from serialtransfer.core.protocols.dpuart_batch import (
@@ -146,6 +146,61 @@ class TestDpuartMultiSession(unittest.TestCase):
                 sender.request_cancel()
                 receiver.request_cancel()
                 for thread in threads:
+                    thread.join(2.0)
+            pipe.close()
+
+    def test_cancel_marks_queued_jobs_cancelled(self):
+        """整批取消后，尚未启动的排队文件也要变成已取消。"""
+        files = []
+        for index, size in enumerate((200_000, 50_000, 20_000)):
+            path = self.dir / f"cancel_{index}.bin"
+            path.write_bytes(os.urandom(size))
+            files.append(path)
+        pipe = MemoryPipe()
+        sender = DpuartBatchSender(
+            SlowingStream(pipe.b), paths=[str(path) for path in files],
+            packet_size=1024, start_timeout=5, ack_timeout=2,
+        )
+        receiver = DpuartBatchReceiver(
+            pipe.a, str(self.out), start_timeout=5, idle_grace=0.2,
+        )
+        errors = {}
+        threads = []
+
+        def runner(name, session):
+            try:
+                session.run()
+            except BaseException as exc:  # noqa: BLE001
+                errors[name] = exc
+
+        for name, session in (("rx", receiver), ("tx", sender)):
+            thread = threading.Thread(
+                target=runner, args=(name, session), daemon=True
+            )
+            thread.start()
+            threads.append(thread)
+        try:
+            _wait(
+                lambda: sender.job_states().get(file_key(str(files[0])), {})
+                .get("transferred", 0) > 0,
+                message="取消测试文件没有开始发送",
+            )
+            sender.request_cancel()
+            for thread in threads:
+                thread.join(10)
+            self.assertIsInstance(errors.get("tx"), TransferCancelled)
+            states = {
+                info["state"] for info in sender.job_states().values()
+            }
+            self.assertTrue(
+                states <= {"done", "failed", "cancelled"}, states
+            )
+            self.assertIn("cancelled", states)
+        finally:
+            sender.request_cancel()
+            receiver.request_cancel()
+            for thread in threads:
+                if thread.is_alive():
                     thread.join(2.0)
             pipe.close()
 

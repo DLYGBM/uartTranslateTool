@@ -3,8 +3,9 @@
 支持在 ZMODEM 与 DPUART 之间切换，两种协议各自保存一份文件列表和勾选状态；
 面板与对应协议的“上传列表…”对话框共用数据，选好文件点一下就发送。
 
-DPUART 模式下每个文件一行，行尾提供“发送”和“暂停/继续”按钮。DPUART 的
-多会话发送器允许暂停一个文件后继续发送其他文件；ZMODEM 没有多会话能力，
+DPUART 模式下每个文件一行，行尾提供“发送”和“暂停/继续”按钮，文件名
+下方有独立的进度条。DPUART 的多会话发送器允许暂停一个文件后继续发送其他
+文件；列表上传时用这些行内进度代替弹出式进度窗口。ZMODEM 没有多会话能力，
 因此不显示逐文件按钮。
 """
 
@@ -13,8 +14,8 @@ from __future__ import annotations
 import os
 from typing import Iterable, Optional
 
-from PyQt6.QtCore import QSignalBlocker, Qt, pyqtSignal
-from PyQt6.QtGui import QBrush, QColor
+from PyQt6.QtCore import QRectF, QSignalBlocker, Qt, pyqtSignal
+from PyQt6.QtGui import QBrush, QColor, QPainter
 from PyQt6.QtWidgets import (
     QComboBox,
     QDockWidget,
@@ -25,6 +26,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QMessageBox,
     QPushButton,
+    QStyledItemDelegate,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -35,6 +37,10 @@ from ..core.common import file_key, human_size
 
 # QTreeWidgetItem 的自定义数据角色：保存不带状态后缀的原始文件名/大小文本
 _BASE_TEXT_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+#: 逐文件进度条数值（0～1000）和颜色
+_PROGRESS_ROLE = int(Qt.ItemDataRole.UserRole) + 2
+_PROGRESS_COLOR_ROLE = int(Qt.ItemDataRole.UserRole) + 3
+_BAR_EXTRA_HEIGHT = 11
 
 # 逐文件按钮上方的状态后缀
 _STATE_LABELS = {
@@ -58,6 +64,50 @@ _STATE_COLORS = {
     "failed": "#B91C1C",
     "cancelled": "#6B7280",
 }
+
+
+class DpuartFileDelegate(QStyledItemDelegate):
+    """在文件名所在的列底部画一条逐文件进度条。
+
+    不改变原生复选框和文字，只根据数据角色增加行高并绘制进度条；进度条
+    只在 DPUART 且有发送状态时出现。
+    """
+
+    def sizeHint(self, option, index):  # noqa: N802 - Qt 接口
+        size = super().sizeHint(option, index)
+        if index.data(_PROGRESS_ROLE) is not None:
+            size.setHeight(size.height() + _BAR_EXTRA_HEIGHT)
+        return size
+
+    def paint(self, painter, option, index):  # noqa: N802 - Qt 接口
+        super().paint(painter, option, index)
+        progress = index.data(_PROGRESS_ROLE)
+        if progress is None:
+            return
+        try:
+            value = max(0, min(1000, int(progress)))
+        except (TypeError, ValueError):
+            value = 0
+        rect = option.rect
+        bar_height = 6.0
+        left = rect.left() + 4.0
+        right = rect.right() - 4.0
+        if right <= left:
+            return
+        bar = QRectF(left, rect.bottom() - bar_height - 2.0,
+                     right - left, bar_height)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#E5E7EB"))
+        painter.drawRoundedRect(bar, bar_height / 2, bar_height / 2)
+        if value > 0:
+            fill = QRectF(bar.left(), bar.top(),
+                          bar.width() * value / 1000.0, bar.height())
+            color = index.data(_PROGRESS_COLOR_ROLE) or "#2563EB"
+            painter.setBrush(QColor(str(color)))
+            painter.drawRoundedRect(fill, bar_height / 2, bar_height / 2)
+        painter.restore()
 
 
 class DpuartRowActions(QWidget):
@@ -92,12 +142,22 @@ class DpuartRowActions(QWidget):
         can_control: bool,
     ) -> None:
         """根据队列状态更新两个按钮的文字、可用性和提示。"""
-        busy = state in ("queued", "active", "pausing", "paused", "resuming")
-        self.send_button.setEnabled(bool(can_send) and not busy and state is None)
+        # 批次结束后仍保留上一批的完成/失败状态；此时“发送”应能重新发起。
+        restartable = (
+            state in ("done", "failed", "cancelled") and not can_control
+        )
+        self.send_button.setEnabled(
+            bool(can_send) and (state is None or restartable)
+        )
         if state is None:
             self.send_button.setToolTip(f"立即单独发送 {filename}；其他文件继续排队")
         elif state in ("done", "failed", "cancelled"):
-            self.send_button.setToolTip(f"{filename} 本次已结束，等待当前批次结束")
+            if restartable:
+                self.send_button.setToolTip(f"重新发送 {filename}")
+            else:
+                self.send_button.setToolTip(
+                    f"{filename} 本次已结束，等待当前批次结束"
+                )
         else:
             self.send_button.setToolTip(f"{filename} 正在发送队列中")
 
@@ -139,6 +199,10 @@ class QuickSendDock(QDockWidget):
     state_changed = pyqtSignal(list, list)
     #: “更多…”打开完整的上传列表对话框
     more_requested = pyqtSignal()
+    #: 暂停/继续当前整批上传
+    pause_all_requested = pyqtSignal()
+    #: 停止当前整批上传
+    stop_requested = pyqtSignal()
     #: 切换到另一种协议（zmodem / dpuart），主窗口据此换入对应列表
     protocol_changed = pyqtSignal(str)
 
@@ -160,6 +224,8 @@ class QuickSendDock(QDockWidget):
         self._connected = True
         self._busy = False
         self._dpuart_batch_active = False
+        self._dpuart_paused = False
+        self._dialog_open = False
         self._job_states: dict[str, dict] = {}
         self._row_actions: dict[str, DpuartRowActions] = {}
 
@@ -192,14 +258,17 @@ class QuickSendDock(QDockWidget):
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
         self.list_widget.setToolTip(
-            "勾选要批量发送的文件；DPUART 模式下每行可以单独发送、暂停/继续。"
-            "也可以把文件直接拖到这个列表里。"
+            "勾选要批量发送的文件；DPUART 模式下每行可以单独发送、暂停/继续，"
+            "并在文件名下方显示该文件的进度条。也可以把文件直接拖到这个列表里。"
         )
         header = self.list_widget.header()
         header.setStretchLastSection(False)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
         self.list_widget.setColumnWidth(1, 90)
+        self.list_widget.setItemDelegateForColumn(
+            0, DpuartFileDelegate(self.list_widget)
+        )
         # 让拖放落到面板本身，由面板统一处理
         self.list_widget.setAcceptDrops(False)
         self.list_widget.viewport().setAcceptDrops(False)
@@ -239,10 +308,23 @@ class QuickSendDock(QDockWidget):
         self.start_button.setToolTip("立即发送勾选的文件（对端会自动接收）")
         self.start_button.setEnabled(False)
         self.start_button.clicked.connect(self._emit_send)
+        self.pause_all_button = QPushButton("全部暂停")
+        self.pause_all_button.setToolTip(
+            "暂停当前批次所有未完成文件；逐文件暂停请用各行按钮"
+        )
+        self.pause_all_button.setVisible(False)
+        self.pause_all_button.clicked.connect(self.pause_all_requested.emit)
+        self.stop_button = QPushButton("停止")
+        self.stop_button.setObjectName("danger")
+        self.stop_button.setToolTip("停止当前整批上传（包括已暂停的文件）")
+        self.stop_button.setVisible(False)
+        self.stop_button.clicked.connect(self.stop_requested.emit)
         self.more_button = QPushButton("更多…")
         self.more_button.setToolTip("打开完整的上传列表")
         self.more_button.clicked.connect(self.more_requested.emit)
         bottom.addWidget(self.start_button, 1)
+        bottom.addWidget(self.pause_all_button)
+        bottom.addWidget(self.stop_button)
         bottom.addWidget(self.more_button)
         layout.addLayout(bottom)
 
@@ -268,26 +350,23 @@ class QuickSendDock(QDockWidget):
         self._update_protocol_hint()
         self._refresh_row_actions()
         self._update_total()
+        self.list_widget.doItemsLayout()
 
     def _on_protocol_changed(self, _index: int = 0) -> None:
         self._update_protocol_hint()
         self._refresh_row_actions()
         self._update_total()
+        self.list_widget.doItemsLayout()
         self.protocol_changed.emit(self.current_protocol())
 
     def _update_protocol_hint(self) -> None:
         is_dpuart = self.current_protocol() == "dpuart"
         self.list_widget.setColumnHidden(1, not is_dpuart)
         if is_dpuart:
-            self.start_button.setToolTip(
-                "立即发送勾选的文件（对端开启自动接收或已点“接收 DPUART…”）；"
-                "每行还可单独发送、暂停/继续"
-            )
             self.more_button.setToolTip(
                 "打开 DPUART 上传列表（管理多个文件与勾选）"
             )
         else:
-            self.start_button.setToolTip("立即发送勾选的文件（对端会自动接收）")
             self.more_button.setToolTip(
                 "打开 ZMODEM 上传列表（可设置远端启动命令）"
             )
@@ -314,6 +393,30 @@ class QuickSendDock(QDockWidget):
         self._refresh_row_actions()
         self._update_total()
 
+    def set_dpuart_paused(self, paused: bool) -> None:
+        """同步发送器整体暂停状态，更新“全部暂停/全部继续”文字。"""
+        paused = bool(paused)
+        if paused == self._dpuart_paused:
+            return
+        self._dpuart_paused = paused
+        self.pause_all_button.setText("全部继续" if paused else "全部暂停")
+        if paused:
+            self.pause_all_button.setToolTip(
+                "继续当前批次所有暂停的文件；全部暂停确认后可断开串口"
+            )
+        else:
+            self.pause_all_button.setToolTip(
+                "暂停当前批次所有未完成文件；逐文件暂停请用各行按钮"
+            )
+
+    def set_dialog_open(self, opened: bool) -> None:
+        """有进度窗口时，整批暂停/停止由窗口负责，列表底栏不重复显示。"""
+        opened = bool(opened)
+        if opened == self._dialog_open:
+            return
+        self._dialog_open = opened
+        self._update_total()
+
     def set_send_enabled(self, enabled: bool) -> None:
         """兼容旧调用：用“是否允许发送”设置连接状态。"""
         self._connected = bool(enabled)
@@ -336,10 +439,35 @@ class QuickSendDock(QDockWidget):
             for key, value in new_states.items()
         }
         self._job_states = new_states
-        # 进度字节数每次都在变，但列表只显示状态和错误；只有这些变化才重绘。
+        # 每个文件单独显示进度：即使只在发送中，也要刷新进度条。
+        self._refresh_row_actions()
         if old_ui != new_ui:
-            self._refresh_row_actions()
             self._update_total()
+            # 进度条出现/消失会改变行高。
+            self.list_widget.doItemsLayout()
+
+    @staticmethod
+    def _progress_percent_info(info: Optional[dict]) -> Optional[int]:
+        if not info:
+            return None
+        state = info.get("state")
+        if not state:
+            return None
+        if state == "done":
+            return 100
+        try:
+            total = int(info.get("total") or 0)
+            transferred = int(info.get("transferred") or 0)
+        except (TypeError, ValueError):
+            total = 0
+            transferred = 0
+        if total <= 0:
+            return 0
+        return max(0, min(100, int(round(transferred * 100.0 / total))))
+
+    def progress_percent(self, path: str) -> Optional[int]:
+        """供界面和测试读取某个文件的进度百分比；没有任务返回 None。"""
+        return self._progress_percent_info(self._job_states.get(file_key(path)))
 
     def job_state(self, path: str) -> Optional[str]:
         info = self._job_states.get(file_key(path))
@@ -369,6 +497,7 @@ class QuickSendDock(QDockWidget):
                 self._append(path)
         self._refresh_row_actions()
         self._update_total()
+        self.list_widget.doItemsLayout()
 
     def checked_paths(self) -> list[str]:
         """按列表顺序返回勾选的文件。"""
@@ -449,11 +578,30 @@ class QuickSendDock(QDockWidget):
             error = str(info.get("error") or "")
             if error:
                 tooltip += f"\n{error}"
+        percent = (
+            self._progress_percent_info(info)
+            if is_dpuart and state else None
+        )
+        if percent is not None:
+            tooltip += f"\n进度：{percent}%"
+            try:
+                total = int(info.get("total") or 0)
+                transferred = int(info.get("transferred") or 0)
+            except (TypeError, ValueError):
+                total = 0
+                transferred = 0
+            if total > 0:
+                tooltip += f"（{human_size(transferred)} / {human_size(total)}）"
         color = _STATE_COLORS.get(str(state)) if is_dpuart and state else None
         with QSignalBlocker(self.list_widget):
             item.setText(0, text)
             item.setToolTip(0, tooltip)
             item.setForeground(0, QBrush(QColor(color)) if color else QBrush())
+            item.setData(
+                0, _PROGRESS_ROLE,
+                percent * 10 if percent is not None else None,
+            )
+            item.setData(0, _PROGRESS_COLOR_ROLE, color)
 
         actions = self._row_actions.get(key)
         if actions is not None:
@@ -486,7 +634,15 @@ class QuickSendDock(QDockWidget):
                 self._append(path)
         self._refresh_row_actions()
         self._update_total()
+        self.list_widget.doItemsLayout()
         self._emit_state()
+
+    def _state_blocks_edit(self, state: Optional[str]) -> bool:
+        if state is None:
+            return False
+        if self._dpuart_batch_active:
+            return True
+        return state not in ("done", "failed", "cancelled")
 
     def _remove_selected(self) -> None:
         item = self.list_widget.currentItem()
@@ -496,7 +652,9 @@ class QuickSendDock(QDockWidget):
         if row < 0:
             return
         path = item.data(0, Qt.ItemDataRole.UserRole)
-        if path and file_key(str(path)) in self._job_states:
+        is_dpuart = self.current_protocol() == "dpuart"
+        state = self.job_state(str(path)) if path and is_dpuart else None
+        if path and self._state_blocks_edit(state):
             QMessageBox.information(
                 self, "快速发送",
                 "这个文件正在发送、排队或已暂停，请先完成整个批次或取消传输后再移除。",
@@ -504,14 +662,22 @@ class QuickSendDock(QDockWidget):
             return
         self.list_widget.takeTopLevelItem(row)
         if path:
-            self._row_actions.pop(file_key(str(path)), None)
+            key = file_key(str(path))
+            self._row_actions.pop(key, None)
+            # 批次已结束时允许移除；一并清掉该文件保留的完成状态。
+            if is_dpuart and not self._dpuart_batch_active:
+                self._job_states.pop(key, None)
         del self.paths[row]
         self._update_total()
         self._emit_state()
 
     def _clear(self) -> None:
+        is_dpuart = self.current_protocol() == "dpuart"
         active = any(
-            file_key(path) in self._job_states for path in self.paths
+            self._state_blocks_edit(
+                self.job_state(path) if is_dpuart else None
+            )
+            for path in self.paths
         )
         if active:
             QMessageBox.information(
@@ -523,6 +689,8 @@ class QuickSendDock(QDockWidget):
             self.list_widget.clear()
         self._row_actions.clear()
         self.paths.clear()
+        if is_dpuart and not self._dpuart_batch_active:
+            self._job_states.clear()
         self._update_total()
         self._emit_state()
 
@@ -603,6 +771,8 @@ class QuickSendDock(QDockWidget):
             queued = values.count("queued")
             paused = values.count("paused")
             failed = values.count("failed")
+            done = values.count("done")
+            cancelled = values.count("cancelled")
             parts = []
             if active:
                 parts.append(f"发送中 {active}")
@@ -612,6 +782,10 @@ class QuickSendDock(QDockWidget):
                 parts.append(f"已暂停 {paused}")
             if failed:
                 parts.append(f"失败 {failed}")
+            if done:
+                parts.append(f"已完成 {done}")
+            if cancelled:
+                parts.append(f"已取消 {cancelled}")
             if parts:
                 text += "；" + "，".join(parts)
 
@@ -629,6 +803,27 @@ class QuickSendDock(QDockWidget):
             ]
             can_start = bool(pending)
         self.start_button.setEnabled(can_start and bool(checked))
+        self.start_button.setText("开始上传")
+        if self.current_protocol() == "dpuart" and self._dpuart_batch_active:
+            self.start_button.setToolTip(
+                "把新勾选的文件追加到当前 DPUART 发送队列"
+            )
+        elif self.current_protocol() == "dpuart":
+            self.start_button.setToolTip(
+                "立即发送勾选的文件（对端开启自动接收或已点“接收 DPUART…”）；"
+                "每行还可单独发送、暂停/继续"
+            )
+        else:
+            self.start_button.setToolTip("立即发送勾选的文件（对端会自动接收）")
+        show_batch_controls = bool(
+            self.current_protocol() == "dpuart"
+            and self._dpuart_batch_active
+            and not self._dialog_open
+        )
+        self.pause_all_button.setVisible(show_batch_controls)
+        self.pause_all_button.setEnabled(show_batch_controls)
+        self.stop_button.setVisible(show_batch_controls)
+        self.stop_button.setEnabled(show_batch_controls)
         all_checked = bool(checked) and len(checked) == len(self.paths)
         self.select_all_button.setText("全不选" if all_checked else "全选")
 
