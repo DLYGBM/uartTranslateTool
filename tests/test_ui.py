@@ -51,6 +51,7 @@ from serialtransfer.ui.dialogs import (
 from serialtransfer.ui.main_window import MainWindow
 from serialtransfer.ui.quick_send import _PROGRESS_ROLE, QuickSendDock
 from serialtransfer.ui.terminal import TerminalView
+from serialtransfer.ui.theme import APP_QSS
 from serialtransfer.ui.workers import TransferWorker
 from tests.tmpdir import make_temp_dir, remove_temp_dir
 
@@ -822,6 +823,14 @@ class TestUI(unittest.TestCase):
             dock.close()
         finally:
             remove_temp_dir(temp)
+
+    def test_quick_send_selected_row_has_dark_text(self):
+        """选中行必须显式指定深色文字，否则无状态文件名会变成白字看不清。"""
+        self.assertRegex(
+            APP_QSS,
+            r"QTreeWidget#quickSendList::item:selected\s*\{[^}]*"
+            r"\bcolor\s*:\s*#111827",
+        )
 
     def test_quick_send_dock_in_window(self):
         """主窗口自带面板，改动会立刻落盘，并与上传列表共用同一份数据。"""

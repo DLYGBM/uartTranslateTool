@@ -151,7 +151,7 @@ QListWidget, QTreeWidget#quickSendList {
 QListWidget::item { padding: 4px 6px; }
 QListWidget::item:selected { background: #E8F0FE; color: #1D4ED8; }
 QTreeWidget#quickSendList::item { padding: 3px 4px; }
-QTreeWidget#quickSendList::item:selected { background: #E8F0FE; }
+QTreeWidget#quickSendList::item:selected { background: #E8F0FE; color: #111827; }
 QPushButton#rowAction {
     padding: 1px 3px;
     min-height: 16px;
