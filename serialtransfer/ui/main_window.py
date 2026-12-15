@@ -60,7 +60,6 @@ from .dialogs import (
     DpuartUploadDialog,
     HelpDialog,
     OptionsDialog,
-    ProtocolChooseDialog,
     SerialSettingsDialog,
     TftpDialog,
     TransferDialog,
@@ -155,7 +154,6 @@ class MainWindow(QMainWindow):
             "frame_size": 4096,
             "dpuart_packet_size": 4096,
             "remote_command": "",
-            "drop_protocol": "zmodem",
         }
         result = {}
         for key, default in defaults.items():
@@ -860,7 +858,13 @@ class MainWindow(QMainWindow):
         self.terminal.append_message(f"传输失败：{short[:240]}", "#EF4444")
 
     def _on_session_cancelled(self) -> None:
-        self.terminal.append_message("传输已取消", "#F59E0B")
+        session = getattr(self.worker, "session", None)
+        if getattr(session, "remote_cancelled", False):
+            self.terminal.append_message(
+                "接收端已取消传输：已停止发送并重置发送状态", "#F59E0B"
+            )
+        else:
+            self.terminal.append_message("传输已取消", "#F59E0B")
 
     def _on_worker_pause_ready(self, ready: bool) -> None:
         """暂停握手状态变化：没有进度窗口时在状态栏提示可断开串口。"""
@@ -1426,7 +1430,7 @@ class MainWindow(QMainWindow):
         self._start_session(session, "发送脚本")
 
     # ------------------------------------------------------------------
-    # 拖放传输：拖入文件后选择协议
+    # 拖放：文件直接加入右侧“快速发送”列表，不自动发送
     # ------------------------------------------------------------------
     @staticmethod
     def _dropped_local_files(mime) -> list[str]:
@@ -1464,37 +1468,32 @@ class MainWindow(QMainWindow):
         skipped = len(paths) - len(files)
         if not files:
             QMessageBox.information(
-                self, "拖放传输",
-                "拖入的内容里没有可发送的文件。\n暂不支持直接拖入文件夹，请拖入文件。",
+                self, "拖放",
+                "拖入的内容里没有可添加的文件。\n暂不支持直接拖入文件夹，请拖入文件。",
             )
             return
-        if not self.transport.is_open:
-            QMessageBox.warning(self, "拖放传输", "请先连接串口，再拖入文件。")
-            return
-        if self._busy:
-            QMessageBox.information(self, "拖放传输", "已有传输正在进行，请先等待完成或取消。")
-            return
-        dialog = ProtocolChooseDialog(
-            files,
-            protocol=str(self.options.get("drop_protocol", "zmodem")),
-            remote_command=str(self.options.get("remote_command", "")),
-            parent=self,
-        )
-        if dialog.exec() != ProtocolChooseDialog.DialogCode.Accepted:
-            self.terminal.append_message("已取消拖放传输", "#F59E0B")
-            return
-        protocol = str(dialog.protocol or "zmodem")
-        self.options["drop_protocol"] = protocol
-        self.settings.setValue("options/drop_protocol", protocol)
+        # 拖进主窗口只负责把文件加入右侧列表，不弹协议选择框，也不自动
+        # 开始发送。当前协议列表决定落到 ZMODEM 还是 DPUART。
+        if not self.quick_dock.isVisible():
+            self.quick_dock.setVisible(True)
+        label = "DPUART" if self.quick_dock.current_protocol() == "dpuart" else "ZMODEM"
+        added = self.quick_dock.add_files(files)
+        if added:
+            message = f"已添加 {added} 个文件到 {label} 快速发送列表"
+            self.status_hint.setText(message)
+            self.terminal.append_message(message, "#22C55E")
+        else:
+            self.status_hint.setText(f"这些文件已在 {label} 快速发送列表中")
         if skipped:
-            self.terminal.append_message(f"已忽略 {skipped} 个文件夹（只能拖入文件）", "#F59E0B")
-        self._send_files_via(protocol, files, dialog.remote_command)
+            self.terminal.append_message(
+                f"已忽略 {skipped} 个文件夹（只能拖入文件）", "#F59E0B"
+            )
 
     def _send_files_via(self, protocol: str, paths: list[str],
                         remote_command: str = "") -> None:
         files = [p for p in paths if os.path.isfile(p)]
         if not files:
-            QMessageBox.warning(self, "拖放传输", "没有有效的文件可发送。")
+            QMessageBox.warning(self, "发送文件", "没有有效的文件可发送。")
             return
         if protocol == "zmodem":
             self.options["remote_command"] = remote_command
@@ -1513,7 +1512,7 @@ class MainWindow(QMainWindow):
         elif protocol == "ascii":
             self._start_ascii(files[0], "none", 0.0, 0.0)
         else:
-            QMessageBox.warning(self, "拖放传输", f"不支持的协议：{protocol}")
+            QMessageBox.warning(self, "发送文件", f"不支持的协议：{protocol}")
 
     # ------------------------------------------------------------------
     # 工具

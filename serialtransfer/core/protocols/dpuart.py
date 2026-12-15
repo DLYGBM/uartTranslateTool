@@ -306,6 +306,8 @@ class DpuartSender(TransferSession):
         self.on_pause_ready = None
         #: F_START_ACK 表示对端是否支持多会话；None 表示尚未握手。
         self.peer_multi_session: Optional[bool] = None
+        #: 是否收到了接收方发来的 F_CANCEL（用于让批量调度器终止整批任务）。
+        self.remote_cancelled = False
         self._io = DpuartFrameIO(stream, self.cancel)
         self._seq = 0
         # 高波特率下每次写 2KB；低波特率下缩短单次写入，避免串口
@@ -453,6 +455,9 @@ class DpuartSender(TransferSession):
             if frame.ftype == F_START_ACK:
                 self.peer_multi_session = bool(frame.seq & MULTI_SESSION_ACK)
                 return
+            if frame.ftype == F_CANCEL:
+                self.remote_cancelled = True
+                raise TransferCancelled("接收方取消了传输")
             if frame.ftype == F_ERROR:
                 raise TransferError(_error_text(frame))
         raise TransferTimeout(
@@ -510,6 +515,7 @@ class DpuartSender(TransferSession):
                 elif frame.ftype == F_ERROR:
                     raise TransferError(_error_text(frame))
                 elif frame.ftype == F_CANCEL:
+                    self.remote_cancelled = True
                     raise TransferCancelled("接收方取消了传输")
         raise TransferTimeout("发送数据超时：接收方未确认数据包")
 
@@ -543,6 +549,7 @@ class DpuartSender(TransferSession):
             if frame.ftype == F_ERROR:
                 raise TransferError(_error_text(frame))
             if frame.ftype == F_CANCEL:
+                self.remote_cancelled = True
                 raise TransferCancelled("接收方取消了传输")
         self.disconnect_safe = True
         self._notify_pause_ready(True)
@@ -598,6 +605,7 @@ class DpuartSender(TransferSession):
             if frame.ftype == F_ERROR:
                 raise TransferError(_error_text(frame))
             if frame.ftype == F_CANCEL:
+                self.remote_cancelled = True
                 raise TransferCancelled("接收方取消了传输")
 
     # ------------------------------------------------------------------
@@ -634,6 +642,7 @@ class DpuartSender(TransferSession):
                 if frame.ftype == F_ERROR:
                     raise TransferError(_error_text(frame))
                 if frame.ftype == F_CANCEL:
+                    self.remote_cancelled = True
                     raise TransferCancelled("接收方取消了传输")
         raise TransferTimeout("等待接收方确认文件完成超时")
 

@@ -251,7 +251,7 @@ class TerminalView(QPlainTextEdit):
 
     # -- 拖放 -------------------------------------------------------------
     def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt 接口
-        # 交给主窗口处理：拖入文件后弹协议选择框，而不是把文本插进终端。
+        # 交给主窗口处理：拖入文件后加入快速发送列表，而不是把文本插进终端。
         event.ignore()
 
     def dropEvent(self, event) -> None:  # noqa: N802 - Qt 接口

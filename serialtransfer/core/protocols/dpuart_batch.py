@@ -605,6 +605,8 @@ class DpuartBatchSender(TransferSession):
         self._closing = False
         self.frame_errors = 0
         self._safe_disconnect = False
+        #: 任一子会话收到接收方的 F_CANCEL 后置位，整批任务都必须终止。
+        self._remote_cancel = threading.Event()
         self.on_pause_ready = None
         for item in selected:
             self._add_job_locked(item)
@@ -613,6 +615,11 @@ class DpuartBatchSender(TransferSession):
     def disconnect_safe(self) -> bool:
         """所有未结束文件都已确认暂停时，才允许真正断开串口。"""
         return self._safe_disconnect
+
+    @property
+    def remote_cancelled(self) -> bool:
+        """是否因为接收方取消而结束了整批任务。"""
+        return self._remote_cancel.is_set()
 
     def _notify_pause_ready(self, ready: bool) -> None:
         callback = self.on_pause_ready
@@ -910,6 +917,12 @@ class DpuartBatchSender(TransferSession):
             result = sender.run()
         except TransferCancelled:
             cancelled = True
+            if sender is not None and getattr(sender, "remote_cancelled", False):
+                # 接收端取消一个会话意味着它已经退出接收流程；继续启动队列里
+                # 的其他文件只会一直等不到 START_ACK，并让界面一直处于忙碌。
+                # 因此这里升级为整批取消，并通知其他（含已暂停的）子会话退出。
+                self._remote_cancel.set()
+                self.request_cancel()
         except Exception as exc:  # noqa: BLE001 - 显示给用户
             error = str(exc) or exc.__class__.__name__
         with self._cond:
@@ -947,6 +960,8 @@ class DpuartBatchSender(TransferSession):
             self._running = True
         try:
             while True:
+                if self._remote_cancel.is_set():
+                    raise TransferCancelled("接收方取消了传输")
                 self._check_cancel()
                 self._schedule()
                 with self._cond:
@@ -955,6 +970,10 @@ class DpuartBatchSender(TransferSession):
                         break
                     self._cond.wait(0.05)
             self._join_children()
+            # 最后一个子会话也可能在我方读完队列状态后收到 F_CANCEL，
+            # 因此结束前再确认一次，避免把远端取消误报为成功。
+            if self._remote_cancel.is_set():
+                raise TransferCancelled("接收方取消了传输")
             return self._make_result()
         except TransferCancelled:
             self._cancel_children()
@@ -989,6 +1008,8 @@ class DpuartBatchSender(TransferSession):
             completed = [job for job in jobs if job.state == "done"]
             failures = [job for job in jobs if job.state == "failed"]
             cancelled = [job for job in jobs if job.state == "cancelled"]
+        if self._remote_cancel.is_set():
+            raise TransferCancelled("接收方取消了传输")
         if self.cancel.is_set():
             raise TransferCancelled("传输已取消")
         if not completed and cancelled:

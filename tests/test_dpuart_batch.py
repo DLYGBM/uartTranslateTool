@@ -204,6 +204,88 @@ class TestDpuartMultiSession(unittest.TestCase):
                     thread.join(2.0)
             pipe.close()
 
+    def test_receiver_cancel_stops_whole_batch_and_allows_restart(self):
+        """接收端取消一个会话后，发送端必须终止整批并重置，之后还能再发。"""
+        first = self.dir / "remote_cancel_a.bin"
+        second = self.dir / "remote_cancel_b.bin"
+        first.write_bytes(os.urandom(300_000))
+        second.write_bytes(os.urandom(50_000))
+        key_a = file_key(str(first))
+        key_b = file_key(str(second))
+        pipe = MemoryPipe()
+        sender = DpuartBatchSender(
+            SlowingStream(pipe.b), paths=[str(first), str(second)],
+            packet_size=1024, start_timeout=5, ack_timeout=2,
+        )
+        receiver = DpuartBatchReceiver(
+            pipe.a, str(self.out), start_timeout=5, idle_grace=0.2,
+        )
+        results = {}
+        errors = {}
+        threads = []
+
+        def runner(name, session):
+            try:
+                results[name] = session.run()
+            except BaseException as exc:  # noqa: BLE001
+                errors[name] = exc
+
+        for name, session in (("rx", receiver), ("tx", sender)):
+            thread = threading.Thread(
+                target=runner, args=(name, session), daemon=True
+            )
+            thread.start()
+            threads.append(thread)
+        try:
+            _wait(
+                lambda: sender.job_states().get(key_a, {})
+                .get("transferred", 0) > 0,
+                message="取消测试文件没有开始发送",
+            )
+            receiver.request_cancel()
+            for thread in threads:
+                thread.join(10)
+            self.assertFalse(threads[0].is_alive())
+            self.assertFalse(threads[1].is_alive())
+            self.assertIsInstance(errors.get("tx"), TransferCancelled)
+            self.assertTrue(sender.remote_cancelled)
+            states = {
+                key: info["state"]
+                for key, info in sender.job_states().items()
+            }
+            self.assertEqual(states.get(key_a), "cancelled")
+            # 第二个文件还没启动，也必须一起取消，不能继续排队或等待对端
+            self.assertEqual(states.get(key_b), "cancelled")
+            self.assertTrue(
+                all(state in ("done", "failed", "cancelled")
+                    for state in states.values())
+            )
+            self.assertEqual(results.get("rx"), None)
+        finally:
+            sender.request_cancel()
+            receiver.request_cancel()
+            for thread in threads:
+                if thread.is_alive():
+                    thread.join(2.0)
+            pipe.close()
+
+        # 取消后建立新的发送/接收会话，确认同一条链路仍可继续传输。
+        restart = self.dir / "remote_cancel_restart.bin"
+        restart.write_bytes(os.urandom(20_000))
+        new_rx, new_tx = run_pair(
+            lambda stream: DpuartBatchReceiver(
+                stream, str(self.out), start_timeout=5, idle_grace=0.2
+            ),
+            lambda stream: DpuartBatchSender(
+                stream, paths=[str(restart)], packet_size=1024,
+                start_timeout=5, ack_timeout=2,
+            ),
+            timeout=30,
+        )
+        self.assertEqual(new_rx.files, [str(self.out / restart.name)])
+        self.assertEqual(new_tx.files, [str(restart)])
+        self.assertFalse((self.out / (restart.name + ".part")).exists())
+
     def test_old_receiver_does_not_get_new_session_while_paused(self):
         """对端是旧单会话接收端时，暂停期间新文件保持排队而不是误发。"""
         first = self.dir / "legacy_a.bin"

@@ -11,9 +11,10 @@ BASE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE))
 sys.path.insert(0, str(BASE / "libs"))
 
-from serialtransfer.core.common import TransferError
+from serialtransfer.core.common import TransferCancelled, TransferError
 from serialtransfer.core.pipe import MemoryPipe
 from serialtransfer.core.protocols.dpuart import (
+    F_CANCEL,
     F_DATA,
     F_END,
     F_PAUSE,
@@ -302,6 +303,19 @@ class TestDpuartTransfer(unittest.TestCase):
                 self.assertEqual(tx.bytes_transferred, source.stat().st_size)
                 self.assertEqual(rx.frame_errors, 0)
                 self.assertEqual(tx.frame_errors, 0)
+
+    def test_remote_cancel_during_start_handshake(self):
+        """接收端在 START 握手阶段取消，发送方不能一直等到超时。"""
+        source = self.dir / "handshake_cancel.bin"
+        source.write_bytes(os.urandom(1024))
+        stream = BytesReader(encode_frame(F_CANCEL, 0xCAFE))
+        sender = DpuartSender(
+            stream, str(source), session_id=0xCAFE,
+            start_timeout=5.0, ack_timeout=1.0,
+        )
+        with self.assertRaises(TransferCancelled):
+            sender.run()
+        self.assertTrue(sender.remote_cancelled)
 
     def test_edge_sizes(self):
         source = self.dir / "edge.bin"

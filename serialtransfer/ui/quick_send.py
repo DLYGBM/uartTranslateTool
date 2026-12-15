@@ -628,6 +628,20 @@ class QuickSendDock(QDockWidget):
             return
         self._append_many(files)
 
+    def add_files(self, paths: Iterable[str]) -> int:
+        """把文件追加到当前协议的列表，返回实际新增的数量。
+
+        供“把文件拖进主窗口”和面板自身的拖放共用；已在列表中的文件和
+        无效路径会被忽略，不改动它们的勾选状态。
+        """
+        files = [
+            os.path.normpath(path) for path in paths
+            if os.path.isfile(path)
+        ]
+        before = len(self.paths)
+        self._append_many(files)
+        return len(self.paths) - before
+
     def _append_many(self, paths: Iterable[str]) -> None:
         with QSignalBlocker(self.list_widget):
             for path in paths:

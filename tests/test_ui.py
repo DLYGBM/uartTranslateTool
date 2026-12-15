@@ -1247,39 +1247,180 @@ class TestUI(unittest.TestCase):
         finally:
             remove_temp_dir(temp)
 
-    def test_dropped_files_need_connection(self):
+    def test_dropped_files_added_to_quick_list(self):
+        """拖入主窗口的文件直接进入当前协议的快速发送列表，不自动发送。"""
         temp = make_temp_dir()
+        window = self.window
+        saved = (
+            window.quick_protocol,
+            list(window.upload_paths),
+            list(window.unchecked_paths),
+            list(window.dpuart_upload_paths),
+            list(window.dpuart_unchecked_paths),
+            window.quick_dock.isVisible(),
+        )
+        names = ("_start_zmodem_send", "_start_dpuart", "_require_connection")
+        originals = {name: getattr(window, name) for name in names}
         try:
             path = temp / "drop.bin"
             path.write_bytes(b"1")
+            folder = temp / "folder"
+            folder.mkdir()
             mime = QMimeData()
             mime.setUrls([QUrl.fromLocalFile(str(path))])
             files = MainWindow._dropped_local_files(mime)
             self.assertEqual(files, [str(path)])
 
-            warnings = []
-            original = QMessageBox.warning
-            QMessageBox.warning = staticmethod(
-                lambda *args, **kwargs: warnings.append(args[2])
-            )
-            try:
-                self.assertFalse(self.window.transport.is_open)
-                self.window._handle_dropped_files(files)
-            finally:
-                QMessageBox.warning = original
-            self.assertEqual(len(warnings), 1)
-            self.assertIn("串口", warnings[0])
+            calls = []
+            for name in names:
+                setattr(window, name,
+                        lambda *args, _name=name, **kwargs: calls.append(_name))
+            window.quick_protocol = "zmodem"
+            window.quick_dock.set_protocol("zmodem")
+            window.upload_paths = []
+            window.quick_dock.set_files([], [])
+            window.quick_dock.setVisible(False)
+            self.assertFalse(window.transport.is_open)
+
+            with mock.patch.object(
+                ProtocolChooseDialog, "exec",
+                side_effect=AssertionError("拖放不应弹出协议选择框"),
+            ):
+                window._handle_dropped_files([str(path), str(folder)])
+
+            self.assertEqual(window.upload_paths, [str(path)])
+            self.assertEqual(window.quick_dock.paths, [str(path)])
+            self.assertFalse(window.quick_dock.isHidden())
+            self.assertFalse(window._busy)
+            self.assertFalse(calls, "拖放只加入列表，不应自动开始发送")
+
+            # 当前列表切到 DPUART 时，拖入文件进入 DPUART 列表。
+            window.quick_dock.set_protocol("dpuart")
+            window.dpuart_upload_paths = []
+            window.quick_dock.set_files([], [])
+            second = temp / "drop2.bin"
+            second.write_bytes(b"2")
+            window._handle_dropped_files([str(second)])
+            self.assertEqual(window.dpuart_upload_paths, [str(second)])
+            # 重复拖入不会产生重复项。
+            window._handle_dropped_files([str(second)])
+            self.assertEqual(window.dpuart_upload_paths, [str(second)])
+            self.assertFalse(calls)
+            self.assertIn("已添加", window.terminal.toPlainText())
         finally:
+            for name, func in originals.items():
+                setattr(window, name, func)
+            window.quick_protocol = saved[0]
+            window.upload_paths = saved[1]
+            window.unchecked_paths = saved[2]
+            window.dpuart_upload_paths = saved[3]
+            window.dpuart_unchecked_paths = saved[4]
+            window.quick_dock.set_protocol(saved[0])
+            paths, unchecked = window._upload_fields(saved[0])
+            window.quick_dock.set_files(paths, unchecked)
+            window.quick_dock.setVisible(saved[5])
+            window._save_settings()
             remove_temp_dir(temp)
 
     def test_terminal_ignores_drops(self):
-        """终端不接收拖放，事件交给主窗口弹协议选择框。"""
+        """终端不接收拖放，事件交给主窗口加入快速发送列表。"""
         self.assertFalse(self.window.terminal.acceptDrops())
         self.assertFalse(self.window.terminal.viewport().acceptDrops())
         self.assertTrue(self.window.acceptDrops())
 
-    def test_drop_dispatch_uses_chosen_protocol(self):
-        """拖放 → 选协议 → 调用对应协议的发送入口。"""
+    def test_remote_cancel_resets_send_state(self):
+        """接收端取消后，界面要退出忙碌并允许马上重新发送。"""
+        temp = make_temp_dir()
+        window = self.window
+        saved = (
+            window.quick_protocol,
+            list(window.dpuart_upload_paths),
+            list(window.dpuart_unchecked_paths),
+            window._dpuart_last_states,
+            window.quick_dock.isVisible(),
+        )
+        transport = window.transport
+        worker = window.worker
+        busy = window._busy
+        try:
+            path = temp / "remote_cancel.bin"
+            path.write_bytes(b"x" * 1024)
+            key = file_key(str(path))
+
+            class FakeManager(DpuartBatchSender):
+                remote_cancelled = True
+
+                def __init__(self):
+                    pass
+
+                def job_states(self):
+                    return {
+                        key: {
+                            "path": str(path), "state": "cancelled",
+                            "error": "", "transferred": 0, "total": 1024,
+                            "order": 0,
+                        }
+                    }
+
+            class FakeTransport:
+                is_open = True
+                config = None
+                error = ""
+                rx_bytes = 0
+                tx_bytes = 0
+
+                def end_session(self):
+                    pass
+
+                def take_rx(self):
+                    return b""
+
+            class FakeWorker:
+                session = FakeManager()
+
+            window.dpuart_upload_paths = [str(path)]
+            window.dpuart_unchecked_paths = []
+            window._dpuart_last_states = {}
+            window.quick_protocol = "dpuart"
+            window.quick_dock.set_protocol("dpuart")
+            window.quick_dock.set_files([str(path)], [])
+            window.quick_dock.setVisible(True)
+            window.transport = FakeTransport()
+            window.worker = FakeWorker()
+            window._busy = True
+            window._update_actions()
+
+            window._on_session_cancelled()
+            window._on_worker_finished()
+
+            self.assertFalse(window._busy)
+            self.assertIsNone(window.worker)
+            self.assertIn("接收端已取消传输", window.terminal.toPlainText())
+            self.assertEqual(window.quick_dock.job_state(str(path)), "cancelled")
+            # 批次已结束且界面不再忙碌，该文件可以立即重新发送。
+            row = window.quick_dock._row_actions[key]
+            self.assertTrue(row.send_button.isEnabled())
+            self.assertFalse(window.quick_dock.pause_all_button.isVisible())
+        finally:
+            window.transport = transport
+            window.worker = worker
+            window._busy = busy
+            window.quick_protocol = saved[0]
+            window.dpuart_upload_paths = saved[1]
+            window.dpuart_unchecked_paths = saved[2]
+            window._dpuart_last_states = saved[3]
+            window.quick_dock.set_protocol(saved[0])
+            paths, unchecked = window._upload_fields(saved[0])
+            window.quick_dock.set_files(paths, unchecked)
+            window._dpuart_last_states = saved[3]
+            window.quick_dock.set_job_states(saved[3])
+            window.quick_dock.setVisible(saved[4])
+            window._update_actions()
+            window._save_settings()
+            remove_temp_dir(temp)
+
+    def test_send_files_via_dispatches_protocols(self):
+        """按协议分发到对应的发送入口（供非拖放流程复用）。"""
         temp = make_temp_dir()
         names = ("_start_zmodem_send", "_start_ymodem", "_start_xmodem",
                  "_start_kermit", "_start_binary", "_start_ascii",
@@ -1300,16 +1441,6 @@ class TestUI(unittest.TestCase):
             self.window.transport = type("FakeTransport", (), {"is_open": True})()
             self.window._busy = False
 
-            with mock.patch.object(ProtocolChooseDialog, "exec",
-                                   return_value=ProtocolChooseDialog.DialogCode.Accepted):
-                self.window._handle_dropped_files([str(first), str(second)])
-
-            self.assertEqual(len(calls), 1)
-            name, args = calls[0]
-            self.assertEqual(name, "_start_zmodem_send")
-            self.assertEqual(args[0], [str(first), str(second)])
-
-            calls.clear()
             self.window._send_files_via("ymodem", [str(first), str(second)])
             self.window._send_files_via("xmodem", [str(first), str(second)])
             self.window._send_files_via("binary", [str(first)])
