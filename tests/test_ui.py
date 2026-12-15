@@ -315,6 +315,29 @@ class TestUI(unittest.TestCase):
         self.assertLess(results[0].duration, 0.1)
         self.assertGreaterEqual(session.paused_seconds, 0.2)
 
+    def test_connection_bar_no_overlap_when_narrow(self):
+        """窗口被压窄时顶部连接栏会隐藏次要内容，布局不再超出可用宽度。"""
+        window = self.window
+        saved_size = window.size()
+        saved_dock = window.quick_dock.isVisible()
+        try:
+            window.quick_dock.setVisible(True)
+            for width in (860, 1000, 1120, 1300):
+                window.resize(width, 700)
+                for _ in range(3):
+                    self.app.processEvents()
+                window._update_connection_bar_layout()
+                self.assertLessEqual(
+                    window.connection_bar.minimumSizeHint().width(),
+                    window.connection_bar.width(),
+                    f"宽度 {width} 时连接栏仍然过宽",
+                )
+        finally:
+            window.resize(saved_size)
+            window.quick_dock.setVisible(saved_dock)
+            window._update_status()
+            self.app.processEvents()
+
     def test_serial_settings(self):
         dialog = SerialSettingsDialog(SerialConfig(port="COM1", baudrate=115200))
         config = dialog.get_config()

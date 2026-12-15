@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Optional
 
 import serial
-from PyQt6.QtCore import QByteArray, QSettings, QSize, Qt, QTimer
+from PyQt6.QtCore import QByteArray, QEvent, QSettings, QSize, Qt, QTimer
 from PyQt6.QtGui import QAction, QIcon, QIntValidator, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication,
@@ -245,23 +245,24 @@ class MainWindow(QMainWindow):
         root.setSpacing(0)
 
         bar = QWidget()
+        self.connection_bar = bar
         bar.setObjectName("connectionBar")
         bar_layout = QHBoxLayout(bar)
         bar_layout.setContentsMargins(14, 8, 14, 8)
         bar_layout.setSpacing(8)
-        title = QLabel(__app_name__)
-        title.setObjectName("appTitle")
-        bar_layout.addWidget(title)
-        bar_layout.addSpacing(16)
-
-        bar_layout.addWidget(QLabel("串口"))
+        self.app_title_label = QLabel(__app_name__)
+        self.app_title_label.setObjectName("appTitle")
+        bar_layout.addWidget(self.app_title_label)
+        self.port_label = QLabel("串口")
+        bar_layout.addWidget(self.port_label)
         self.port_combo = QComboBox()
         self.port_combo.setMinimumWidth(230)
         self.port_combo.setMaximumWidth(320)
         self.port_combo.setToolTip("选择 CH340 等串口设备")
         bar_layout.addWidget(self.port_combo)
 
-        bar_layout.addWidget(QLabel("波特率"))
+        self.baud_label = QLabel("波特率")
+        bar_layout.addWidget(self.baud_label)
         self.baud_combo = QComboBox()
         self.baud_combo.setEditable(True)
         self.baud_combo.setMinimumWidth(118)
@@ -292,6 +293,9 @@ class MainWindow(QMainWindow):
         self.state_label.setObjectName("muted")
         bar_layout.addWidget(self.state_label)
         root.addWidget(bar)
+
+        self._bar_updating = False
+        bar.installEventFilter(self)
 
         terminal_host = QWidget()
         terminal_layout = QVBoxLayout(terminal_host)
@@ -339,6 +343,73 @@ class MainWindow(QMainWindow):
         self._show_welcome()
         self.baud_combo.currentTextChanged.connect(self._on_baud_changed)
         self.port_combo.currentIndexChanged.connect(self._on_port_changed)
+        self._update_connection_bar_layout()
+
+    def _update_connection_bar_layout(self) -> None:
+        """顶部连接栏太窄时逐级隐藏次要内容，避免控件互相挤压重叠。
+
+        窗口右侧的快速发送面板会占用宽度；窗口本身较窄时，工具栏更容易
+        被压到小于所有控件的最小宽度。这里按优先级隐藏：标题 → 状态文字
+        → “串口/波特率”标签 → 状态圆点 → 设置按钮 → 逐步收窄下拉框。
+        窗口重新拉宽后会恢复。
+        """
+        bar = getattr(self, "connection_bar", None)
+        if bar is None or getattr(self, "_bar_updating", False):
+            return
+        needed_attrs = (
+            "app_title_label", "state_label", "port_label", "baud_label",
+            "state_dot", "settings_button", "port_combo", "baud_combo",
+        )
+        if not all(hasattr(self, name) for name in needed_attrs):
+            return
+        available = bar.width()
+        if available <= 0:
+            return
+        layout = bar.layout()
+        self._bar_updating = True
+        try:
+            optional = (
+                self.app_title_label, self.state_label, self.port_label,
+                self.baud_label, self.state_dot, self.settings_button,
+            )
+            for widget in optional:
+                widget.setVisible(True)
+            self.port_combo.setMinimumWidth(230)
+            self.baud_combo.setMinimumWidth(118)
+
+            def required_width() -> int:
+                if layout is not None:
+                    layout.invalidate()
+                return bar.minimumSizeHint().width()
+
+            if required_width() > available:
+                self.app_title_label.setVisible(False)
+            if required_width() > available:
+                self.state_label.setVisible(False)
+            if required_width() > available:
+                self.port_label.setVisible(False)
+                self.baud_label.setVisible(False)
+            if required_width() > available:
+                self.state_dot.setVisible(False)
+            if required_width() > available:
+                self.settings_button.setVisible(False)
+            if required_width() > available:
+                self.port_combo.setMinimumWidth(160)
+                self.baud_combo.setMinimumWidth(96)
+            if required_width() > available:
+                self.port_combo.setMinimumWidth(110)
+                self.baud_combo.setMinimumWidth(80)
+            if required_width() > available:
+                self.port_combo.setMinimumWidth(64)
+                self.baud_combo.setMinimumWidth(64)
+        finally:
+            self._bar_updating = False
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 - Qt 接口
+        if (obj is getattr(self, "connection_bar", None)
+                and event.type() == QEvent.Type.Resize):
+            self._update_connection_bar_layout()
+        return super().eventFilter(obj, event)
 
     def _show_welcome(self) -> None:
         self.terminal.append_text(
@@ -1404,6 +1475,7 @@ class MainWindow(QMainWindow):
             self.state_dot.setStyleSheet("color: #9CA3AF; font-size: 14px;")
             self.state_label.setText("未连接")
         self._update_actions()
+        self._update_connection_bar_layout()
 
     def _update_stats(self) -> None:
         self.status_rx.setText(f"RX {human_size(self.transport.rx_bytes)}")
