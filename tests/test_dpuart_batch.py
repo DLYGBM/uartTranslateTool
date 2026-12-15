@@ -286,6 +286,62 @@ class TestDpuartMultiSession(unittest.TestCase):
         self.assertEqual(new_tx.files, [str(restart)])
         self.assertFalse((self.out / (restart.name + ".part")).exists())
 
+    def test_receiver_cancel_while_all_paused_stops_batch(self):
+        """全部暂停时子线程不读串口，调度器仍要发现接收端取消并复位。"""
+        source = self.dir / "paused_remote_cancel.bin"
+        source.write_bytes(os.urandom(300_000))
+        key = file_key(str(source))
+        pipe = MemoryPipe()
+        sender = DpuartBatchSender(
+            SlowingStream(pipe.b), paths=[str(source)],
+            packet_size=1024, start_timeout=5, ack_timeout=2,
+        )
+        receiver = DpuartBatchReceiver(
+            pipe.a, str(self.out), start_timeout=5, idle_grace=0.2,
+        )
+        errors = {}
+        threads = []
+
+        def runner(name, session):
+            try:
+                session.run()
+            except BaseException as exc:  # noqa: BLE001
+                errors[name] = exc
+
+        for name, session in (("rx", receiver), ("tx", sender)):
+            thread = threading.Thread(
+                target=runner, args=(name, session), daemon=True
+            )
+            thread.start()
+            threads.append(thread)
+        try:
+            _wait(
+                lambda: sender.job_states().get(key, {}).get("transferred", 0) > 0,
+                message="暂停取消测试文件没有开始发送",
+            )
+            self.assertTrue(sender.request_pause())
+            _wait(
+                lambda: sender.disconnect_safe and receiver.disconnect_safe,
+                message="两端没有进入暂停状态",
+            )
+            receiver.request_cancel()
+            for thread in threads:
+                thread.join(5)
+            self.assertFalse(threads[0].is_alive())
+            self.assertFalse(threads[1].is_alive())
+            self.assertIsInstance(errors.get("tx"), TransferCancelled)
+            self.assertTrue(sender.remote_cancelled)
+            self.assertEqual(
+                sender.job_states().get(key, {}).get("state"), "cancelled"
+            )
+        finally:
+            sender.request_cancel()
+            receiver.request_cancel()
+            for thread in threads:
+                if thread.is_alive():
+                    thread.join(2.0)
+            pipe.close()
+
     def test_old_receiver_does_not_get_new_session_while_paused(self):
         """对端是旧单会话接收端时，暂停期间新文件保持排队而不是误发。"""
         first = self.dir / "legacy_a.bin"

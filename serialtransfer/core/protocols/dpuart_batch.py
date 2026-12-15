@@ -607,6 +607,11 @@ class DpuartBatchSender(TransferSession):
         self._safe_disconnect = False
         #: 任一子会话收到接收方的 F_CANCEL 后置位，整批任务都必须终止。
         self._remote_cancel = threading.Event()
+        # 全部会话都暂停时没有子线程读串口，由调度器被动监收 CANCEL；
+        # 只在串口仍打开时读取，断开后不依赖串口。
+        self._monitor_io = (
+            DpuartFrameIO(stream) if stream is not None else None
+        )
         self.on_pause_ready = None
         for item in selected:
             self._add_job_locked(item)
@@ -861,6 +866,43 @@ class DpuartBatchSender(TransferSession):
     # ------------------------------------------------------------------
     # 调度线程
     # ------------------------------------------------------------------
+    def _needs_cancel_monitor_locked(self) -> bool:
+        """当前是否没有任何子线程在读串口，但批次仍未结束。"""
+        jobs = list(self._jobs.values())
+        if not jobs or all(job.state in _TERMINAL_STATES for job in jobs):
+            return False
+        return not any(
+            job.state in ("active", "pausing", "resuming") for job in jobs
+        )
+
+    def _poll_remote_cancel(self) -> None:
+        """全部暂停/无人读取时，检查接收端发来的 CANCEL。
+
+        暂停的会话线程按协议不访问串口，因此接收端此时点“取消”发出的
+        F_CANCEL 需要由调度器读取。串口已断开时直接跳过，不改变
+        “全部暂停后可断口”的行为。
+        """
+        io = self._monitor_io
+        if io is None:
+            return
+        try:
+            is_open = getattr(self.stream, "is_open", True)
+            if callable(is_open):
+                is_open = is_open()
+            if not is_open:
+                return
+        except Exception:
+            return
+        try:
+            frame = io.read_frame(0.02)
+        except DpuartFrameError:
+            return
+        except Exception:
+            return
+        if frame is not None and frame.ftype == F_CANCEL:
+            self._remote_cancel.set()
+            raise TransferCancelled("接收方取消了传输")
+
     def _schedule(self) -> None:
         with self._cond:
             if self._active_key is not None:
@@ -968,7 +1010,11 @@ class DpuartBatchSender(TransferSession):
                     if self._all_terminal():
                         self._closing = True
                         break
-                    self._cond.wait(0.05)
+                    monitor = self._needs_cancel_monitor_locked()
+                    if not monitor:
+                        self._cond.wait(0.05)
+                if monitor:
+                    self._poll_remote_cancel()
             self._join_children()
             # 最后一个子会话也可能在我方读完队列状态后收到 F_CANCEL，
             # 因此结束前再确认一次，避免把远端取消误报为成功。
