@@ -152,6 +152,19 @@ class TestUI(unittest.TestCase):
         self.assertIn("用时", summary)
         self.assertIn("平均", summary)
 
+    def test_transfer_dialog_shows_protocol(self):
+        class Named(TransferSession):
+            name = "ZMODEM 接收"
+
+            def run(self):
+                return TransferResult([], 0, "完成")
+
+        dialog = TransferDialog("某个标题")
+        dialog.bind(TransferWorker(Named(None)))
+        self.assertEqual(dialog.protocol_label.text(), "协议：ZMODEM 接收")
+        dialog._finish()
+        dialog.close()
+
     def test_transfer_dialog_success_shows_time(self):
         dialog = TransferDialog("测试", destination=r"C:\received")
         dialog._on_success(TransferResult([], 1024 * 1024, "完成", duration=4.0))
@@ -201,6 +214,7 @@ class TestUI(unittest.TestCase):
             worker.pause_ready.emit(True)
             self.app.processEvents()
             self.assertIn("可断开串口", dialog.status_label.text())
+            self.assertEqual(dialog.protocol_label.text(), "协议：DPUART 发送")
             dialog._finish()
             dialog.close()
         finally:

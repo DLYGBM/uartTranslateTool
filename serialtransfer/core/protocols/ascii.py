@@ -121,7 +121,7 @@ class RawReceiver(TransferSession):
     “接收 ASCII”和“接收二进制”共用本实现；取消视为正常结束。
     """
 
-    name = "接收"
+    name = "ASCII 接收"
 
     def __init__(
         self,

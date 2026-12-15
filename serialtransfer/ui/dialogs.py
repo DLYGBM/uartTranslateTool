@@ -192,6 +192,7 @@ class TransferDialog(QDialog):
 
     def __init__(self, title: str, parent=None, destination: str = "") -> None:
         super().__init__(parent)
+        self.title_text = title
         self.setWindowTitle(title)
         self.setModal(False)
         self.setMinimumWidth(540)
@@ -211,6 +212,11 @@ class TransferDialog(QDialog):
         self.file_label.setFont(font)
         self.file_label.setWordWrap(True)
         layout.addWidget(self.file_label)
+
+        self.protocol_label = QLabel("协议：—")
+        self.protocol_label.setObjectName("muted")
+        self.protocol_label.setWordWrap(True)
+        layout.addWidget(self.protocol_label)
 
         self.status_label = QLabel("")
         self.status_label.setObjectName("muted")
@@ -286,6 +292,8 @@ class TransferDialog(QDialog):
         if hasattr(worker, "pause_ready"):
             worker.pause_ready.connect(self._on_pause_ready)
         session = getattr(worker, "session", None)
+        protocol = str(getattr(session, "name", "") or self.title_text).strip()
+        self.protocol_label.setText(f"协议：{protocol or self.title_text}")
         mutable = bool(getattr(session, "destination_mutable", False))
         self.change_dir_button.setVisible(mutable and bool(self.destination))
         self.change_dir_button.setEnabled(mutable and bool(self.destination))
