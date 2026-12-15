@@ -79,6 +79,10 @@ F_DONE = 11
 F_ERROR = 12
 F_CANCEL = 13
 
+#: F_START_ACK 的 seq 字段携带的能力位：接收端支持多会话（暂停一个会话时
+#: 仍可接收其他会话）。旧接收端该字段是 0，新发送端据此做兼容性降级。
+MULTI_SESSION_ACK = 1
+
 #: 帧头：版本、类型、会话、序号、值、长度
 _HEADER = struct.Struct("<BBIIQH")
 _CRC = struct.Struct("<I")
@@ -300,6 +304,8 @@ class DpuartSender(TransferSession):
         self.disconnect_safe = False
         self.frame_errors = 0
         self.on_pause_ready = None
+        #: F_START_ACK 表示对端是否支持多会话；None 表示尚未握手。
+        self.peer_multi_session: Optional[bool] = None
         self._io = DpuartFrameIO(stream, self.cancel)
         self._seq = 0
         # 高波特率下每次写 2KB；低波特率下缩短单次写入，避免串口
@@ -445,6 +451,7 @@ class DpuartSender(TransferSession):
             if frame is None or frame.session != self.session_id:
                 continue
             if frame.ftype == F_START_ACK:
+                self.peer_multi_session = bool(frame.seq & MULTI_SESSION_ACK)
                 return
             if frame.ftype == F_ERROR:
                 raise TransferError(_error_text(frame))

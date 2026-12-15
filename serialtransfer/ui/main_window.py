@@ -26,10 +26,10 @@ from PyQt6.QtWidgets import (
 from .. import __app_name__, __version__
 from ..core.common import TransferResult, format_transfer_summary, human_size
 from ..core.protocols.ascii import AsciiSender, BinarySender, RawReceiver
-from ..core.protocols.dpuart import (
-    DpuartReceiver,
-    DpuartSender,
-    find_dpuart_request,
+from ..core.protocols.dpuart import find_dpuart_request
+from ..core.protocols.dpuart_batch import (
+    DpuartBatchReceiver,
+    DpuartBatchSender,
 )
 from ..core.protocols.kermit import KermitReceiver, KermitSender
 from ..core.protocols.xmodem import XmodemReceiver, XmodemSender
@@ -119,6 +119,10 @@ class MainWindow(QMainWindow):
         self.stats_timer.setInterval(500)
         self.stats_timer.timeout.connect(self._update_stats)
         self.stats_timer.start()
+        self.dpuart_jobs_timer = QTimer(self)
+        self.dpuart_jobs_timer.setInterval(100)
+        self.dpuart_jobs_timer.timeout.connect(self._refresh_dpuart_jobs)
+        self.dpuart_jobs_timer.start()
 
     # ------------------------------------------------------------------
     # 配置
@@ -319,6 +323,9 @@ class MainWindow(QMainWindow):
         paths, unchecked = self._upload_fields(self.quick_protocol)
         self.quick_dock.set_files(paths, unchecked)
         self.quick_dock.send_requested.connect(self._quick_send)
+        self.quick_dock.file_send_requested.connect(self._quick_send_file)
+        self.quick_dock.file_pause_requested.connect(self._quick_pause_file)
+        self.quick_dock.file_resume_requested.connect(self._quick_resume_file)
         self.quick_dock.state_changed.connect(self._quick_state_changed)
         self.quick_dock.more_requested.connect(self._open_quick_upload_list)
         self.quick_dock.protocol_changed.connect(self._quick_protocol_changed)
@@ -512,7 +519,8 @@ class MainWindow(QMainWindow):
         self.act_send_kermit.setToolTip("Kermit 基础子集（实验性）；大文件建议使用 ZMODEM")
         self.act_recv_kermit.setToolTip("Kermit 基础子集（实验性）；大文件建议使用 ZMODEM")
         self.act_send_dpuart.setToolTip(
-            "自定义 DPUART 协议：CRC32 校验、包大小可调，支持暂停后断开串口再继续"
+            "自定义 DPUART 协议：CRC32 校验、包大小可调；多文件独立会话，"
+            "暂停一个文件时其他文件可继续，全部暂停后可断开串口再继续"
         )
         self.act_recv_dpuart.setToolTip("等待对端用 DPUART 发送文件（可连续接收多个）")
         self.act_options = self._make_action("选项…", self._open_options, enabled=True)
@@ -663,12 +671,13 @@ class MainWindow(QMainWindow):
         worker = self.worker
         session = getattr(worker, "session", None) if worker is not None else None
         local_control = bool(getattr(session, "supports_pause", False))
+        resume_label = str(getattr(session, "resume_label", "继续"))
         if connected:
             if local_control:
-                return "已暂停（已重新连接，点“继续”恢复传输）"
+                return f"已暂停（已重新连接，点“{resume_label}”恢复传输）"
             return "已暂停（已重新连接，等待发送方继续）"
         if local_control:
-            return "已暂停（串口已断开，重新连接后点“继续”）"
+            return f"已暂停（串口已断开，重新连接后点“{resume_label}”）"
         return "已暂停（串口已断开，重新连接后等待发送方继续）"
 
     def _disconnect(self) -> None:
@@ -811,6 +820,7 @@ class MainWindow(QMainWindow):
         self._sniff_tail = b""
         self._update_actions()
         self._update_stats()
+        self._refresh_dpuart_jobs()
         self.status_hint.setText("就绪")
 
     def _on_session_success(self, result: TransferResult) -> None:
@@ -1074,7 +1084,7 @@ class MainWindow(QMainWindow):
             return
         try:
             packet_size = int(self.options.get("dpuart_packet_size", 4096))
-            session = DpuartSender(
+            session = DpuartBatchSender(
                 self.transport,
                 paths=files,
                 packet_size=packet_size,
@@ -1085,6 +1095,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "DPUART 发送", f"无法开始发送：{exc}")
             return
         self._start_session(session, "DPUART 发送")
+        self._refresh_dpuart_jobs()
 
     def _recv_dpuart(self) -> None:
         if not self._require_connection():
@@ -1100,7 +1111,7 @@ class MainWindow(QMainWindow):
             directory = self._receive_dir("DPUART 接收")
             if not directory:
                 return
-        session = DpuartReceiver(
+        session = DpuartBatchReceiver(
             self.transport,
             directory,
             overwrite=bool(self.options.get("overwrite", False)),
@@ -1139,17 +1150,93 @@ class MainWindow(QMainWindow):
         self.quick_dock.set_files(paths, unchecked)
         self.settings.setValue("window/quick_protocol", protocol)
 
+    def _current_dpuart_manager(self) -> Optional[DpuartBatchSender]:
+        worker = self.worker
+        if worker is None:
+            return None
+        session = getattr(worker, "session", None)
+        if isinstance(session, DpuartBatchSender):
+            return session
+        return None
+
+    def _refresh_dpuart_jobs(self) -> None:
+        """把多文件发送器的逐文件状态同步到快速发送列表。"""
+        manager = self._current_dpuart_manager()
+        if manager is None:
+            self.quick_dock.set_job_states({})
+            return
+        try:
+            states = manager.job_states()
+        except Exception:
+            states = {}
+        self.quick_dock.set_job_states(states)
+
+    def _quick_append_dpuart(self, paths: list[str]) -> bool:
+        """当前已有 DPUART 多文件发送时，把文件追加到它的队列。"""
+        manager = self._current_dpuart_manager()
+        if manager is None:
+            return False
+        added = manager.enqueue_files(list(paths))
+        self._refresh_dpuart_jobs()
+        if added == 0:
+            QMessageBox.information(
+                self, "DPUART 上传",
+                "这些文件已经在当前发送队列中，或当前传输正在收尾。",
+            )
+        return True
+
     def _quick_send(self, paths) -> None:
         if not paths:
             QMessageBox.information(self, "快速发送", "请先勾选要发送的文件。")
             return
-        if not self._require_connection():
-            return
         protocol = self.quick_dock.current_protocol()
         if protocol == "dpuart":
+            manager = self._current_dpuart_manager()
+            if manager is not None:
+                if not self.transport.is_open:
+                    QMessageBox.warning(self, "DPUART 上传", "请先连接串口。")
+                    return
+                self._quick_append_dpuart(list(paths))
+                return
+            if not self._require_connection():
+                return
             self._start_dpuart(list(paths))
-        else:
-            self._start_zmodem_send(list(paths), self.options.get("remote_command", ""))
+            return
+        if not self._require_connection():
+            return
+        self._start_zmodem_send(list(paths), self.options.get("remote_command", ""))
+
+    def _quick_send_file(self, path: str) -> None:
+        """快速发送列表里点击某个文件的“发送”。"""
+        if self.quick_dock.current_protocol() != "dpuart":
+            return
+        if not os.path.isfile(path):
+            QMessageBox.warning(self, "DPUART 上传", f"文件不存在：\n{path}")
+            return
+        manager = self._current_dpuart_manager()
+        if manager is not None:
+            if not self.transport.is_open:
+                QMessageBox.warning(self, "DPUART 上传", "请先连接串口。")
+                return
+            self._quick_append_dpuart([path])
+            return
+        if not self._require_connection():
+            return
+        self._start_dpuart([path])
+
+    def _quick_pause_file(self, path: str) -> None:
+        manager = self._current_dpuart_manager()
+        if manager is None:
+            return
+        manager.pause_file(path)
+        self._refresh_dpuart_jobs()
+
+    def _quick_resume_file(self, path: str) -> None:
+        manager = self._current_dpuart_manager()
+        if manager is None:
+            return
+        manager.resume_file(path)
+        self._refresh_dpuart_jobs()
 
     def _checked_upload_paths(self, protocol: str = "zmodem") -> list[str]:
         """上传列表里当前勾选的文件，排除上次取消勾选的。"""
@@ -1457,7 +1544,9 @@ class MainWindow(QMainWindow):
         self.act_options.setEnabled(not busy)
         self.act_stop.setEnabled(busy)
         self.terminal.input_enabled = not busy
-        self.quick_dock.set_send_enabled(connected and not busy)
+        worker_session = getattr(self.worker, "session", None) if self.worker else None
+        dpuart_batch_active = isinstance(worker_session, DpuartBatchSender)
+        self.quick_dock.set_runtime_state(connected, busy, dpuart_batch_active)
         if connected:
             cfg = self.transport.config or self.serial_config
             self.status_port.setText(

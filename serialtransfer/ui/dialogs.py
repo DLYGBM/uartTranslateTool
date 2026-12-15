@@ -202,6 +202,8 @@ class TransferDialog(QDialog):
         self._saw_result = False
         self.paused = False
         self.destination = destination
+        self._pause_label = "暂停"
+        self._resume_label = "继续"
 
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
@@ -300,10 +302,15 @@ class TransferDialog(QDialog):
         self.open_dir_button.setEnabled(bool(self.destination))
         pausable = bool(getattr(session, "supports_pause", False))
         self.paused = False
+        self._pause_label = str(getattr(session, "pause_label", "暂停"))
+        self._resume_label = str(getattr(session, "resume_label", "继续"))
         self.pause_button.setVisible(pausable)
         self.pause_button.setEnabled(pausable)
-        self.pause_button.setText("暂停")
-        if hasattr(session, "on_pause_ready"):
+        self.pause_button.setText(self._pause_label)
+        pause_tooltip = getattr(session, "pause_tooltip", None)
+        if pause_tooltip:
+            self.pause_button.setToolTip(str(pause_tooltip))
+        elif hasattr(session, "on_pause_ready"):
             self.pause_button.setToolTip(
                 "DPUART：暂停并得到对端确认后可以断开串口；"
                 "重新连接后点“继续”，从断点接着传。"
@@ -429,7 +436,9 @@ class TransferDialog(QDialog):
     def _on_pause_ready(self, ready: bool) -> None:
         """DPUART 暂停握手完成：此时断开串口不会中断传输。"""
         if self.running and ready and self.paused:
-            self.status_label.setText("已暂停（可断开串口；重新连接后点“继续”）")
+            self.status_label.setText(
+                f"已暂停（可断开串口；重新连接后点“{self._resume_label}”）"
+            )
 
     def set_pause_hint(self, text: str) -> None:
         if self.running:
@@ -441,11 +450,11 @@ class TransferDialog(QDialog):
         if self.paused:
             self.worker.resume()
             self.paused = False
-            self.pause_button.setText("暂停")
+            self.pause_button.setText(self._pause_label)
             self.status_label.setText("继续传输…")
         elif self.worker.pause():
             self.paused = True
-            self.pause_button.setText("继续")
+            self.pause_button.setText(self._resume_label)
             self.status_label.setText("已暂停（正在等待当前数据块完成）")
 
     def _cancel_or_close(self) -> None:
@@ -531,7 +540,9 @@ class ZmodemUploadDialog(QDialog):
         if self.protocol == "dpuart":
             hint_text = (
                 "勾选要上传的文件，点击“开始上传”后本机立即发起 DPUART，按列表顺序"
-                "逐个发送勾选的文件。只想保存列表和勾选（不发送）就点“确定”；"
+                "逐个发送勾选的文件；发送后可在右侧“快速发送”面板（切到 DPUART）"
+                "逐文件暂停/继续。"
+                "只想保存列表和勾选（不发送）就点“确定”；"
                 "点“取消”则本次改动全部作废。对端保持空闲即可自动接收，也可以先点"
                 "“接收 DPUART…”；发送包大小在“工具 → 选项 → DPUART”设置。"
             )
@@ -919,7 +930,7 @@ PROTOCOL_CHOICES: tuple[tuple[str, str, str], ...] = (
     ("zmodem", "ZMODEM 上传（推荐）",
      "速度快、支持多文件；对端是本软件时自动接收，对端是 Linux shell 时自动发送远端命令。"),
     ("dpuart", "DPUART 上传",
-     "自定义协议；支持多文件队列，带 CRC32/SHA-256 校验，可设包大小，暂停后可断开串口再继续。"),
+     "自定义协议；多文件独立会话，暂停一个文件时其他文件可继续；带 CRC32/SHA-256 校验，全部暂停后可断开串口再继续。"),
     ("ymodem", "YMODEM 上传",
      "支持多文件并携带文件名；需要对方先点“接收 Ymodem”。"),
     ("xmodem", "XMODEM 上传",
@@ -1150,9 +1161,10 @@ class OptionsDialog(QDialog):
 
         self.dpuart_hint = QLabel(
             "DPUART 每个数据包带 CRC32，整个文件再校验 SHA-256；校验出错会 NAK 并自动重发。\n"
-            "发送时点“暂停”，接收方确认后可以断开串口；重新连接后点进度窗口的“继续”，"
-            "程序会发送继续帧从断点接着传。\n"
-            "发送端可以一次勾选多个文件，按列表顺序逐个发送；包大小只在发送端生效，接收端自动适应。"
+            "每个文件默认作为独立会话排队；在快速发送列表里可以暂停一个文件，"
+            "同时继续发送其他文件。\n"
+            "进度窗口的“全部暂停”会暂停所有未完成文件，接收方确认后可断开串口，"
+            "重新连接再点“全部继续”。包大小只在发送端生效，接收端自动适应。"
         )
         self.dpuart_hint.setWordWrap(True)
         self.dpuart_hint.setObjectName("hint")
@@ -1232,20 +1244,25 @@ class HelpDialog(QDialog):
             <p>发送端点“传输 → 发送 DPUART…”或打开“DPUART 上传列表…”。接收端保持终端空闲并开启
             自动接收即可自动检测 DPUART 请求，也可以手动点“传输 → 接收 DPUART…”。DPUART 是本软件的
             自定义协议：每个数据包带 CRC32，整文件再校验 SHA-256，校验失败会自动重发。发送包大小在
-            “工具 → 选项 → DPUART”设置，可选 128 字节到 16 KB。发送列表支持多文件，接收端只需启动
-            一次接收，发送端会按列表顺序逐个发送。</p>
-            <p>暂停：在发送端进度窗口点“暂停”，等接收方确认后状态会提示可以断开串口；
-            这时关闭串口或拔掉 USB 线都不会中断传输。重新连接串口后点“继续”，程序会发送
+            “工具 → 选项 → DPUART”设置，可选 128 字节到 16 KB。发送列表里的每个文件默认
+            作为一个独立会话排队，接收端只需启动一次接收；旧版单会话批量仍然兼容。</p>
+            <p>逐文件暂停：在右侧“快速发送”列表切到 DPUART，每行都有“发送”和“暂停/继续”
+            按钮。暂停一个文件后，其他文件仍会继续发送；被暂停的文件点“继续”后重新排队，
+            轮到它时从断点恢复。这需要两端都更新到支持多会话的版本。</p>
+            <p>全部暂停：在发送端进度窗口点“全部暂停”，等接收方确认后状态会提示可以断开串口；
+            这时关闭串口或拔掉 USB 线都不会中断传输。重新连接串口后点“全部继续”，程序会发送
             继续帧，接收方回确认帧，然后从已确认的位置接着传。接收端不需要点“继续”。
             两端程序都必须保持打开；暂停握手尚未完成时断开仍会取消传输。</p>
             <h3>快速发送面板</h3>
             <p>窗口右侧的“快速发送”是常驻的上传列表：顶部可切换 ZMODEM / DPUART，两种协议各自保存
             一份列表与勾选状态；添加或拖入文件、勾选后点“开始上传”即可，不需要每次走“传输”菜单。
             面板和对应协议的“上传列表…”对话框共用同一份数据，改动会立即保存。ZMODEM 的“更多…”
-            可设置远端启动命令，DPUART 的“更多…”管理自己的上传列表。
+            可设置远端启动命令，DPUART 的“更多…”管理自己的上传列表。DPUART 模式下每行还有
+            单独的“发送”和“暂停/继续”按钮，可以只发某个文件或暂停某个文件后继续发其他文件。
             面板可用“窗口 → 显示快速发送面板”（Ctrl+Shift+L）显示或隐藏，右上角 × 也能关掉。</p>
             <h3>暂停 / 继续</h3>
-            <p>发送（上传）时进度窗口里有“暂停”按钮，点一下变成“继续”。暂停会在当前
+            <p>发送（上传）时进度窗口里有“暂停”按钮，点一下变成“继续”；DPUART 多文件发送时
+            显示为“全部暂停/全部继续”，快速发送列表里还可以逐文件暂停/继续。暂停会在当前
             数据块/数据段传完后生效，继续后从当前位置接着传，不会从头重来；暂停时间
             不计入“用时”和平均速率。为了让对端在暂停期间不超时，程序会自动应答对方的
             重发请求并保活（ZMODEM 每几秒仅放行 1 个字节），所以暂停时进度条基本不动

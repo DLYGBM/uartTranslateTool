@@ -141,7 +141,7 @@ QPlainTextEdit#terminal {
     selection-background-color: #264F78;
     selection-color: #FFFFFF;
 }
-QListWidget {
+QListWidget, QTreeWidget#quickSendList {
     background: #FFFFFF;
     color: #111827;
     border: 1px solid #D1D5DB;
@@ -150,6 +150,13 @@ QListWidget {
 }
 QListWidget::item { padding: 4px 6px; }
 QListWidget::item:selected { background: #E8F0FE; color: #1D4ED8; }
+QTreeWidget#quickSendList::item { padding: 3px 4px; }
+QTreeWidget#quickSendList::item:selected { background: #E8F0FE; }
+QPushButton#rowAction {
+    padding: 1px 3px;
+    min-height: 16px;
+    font-size: 8pt;
+}
 QProgressBar {
     background: #E5E7EB;
     border: none;

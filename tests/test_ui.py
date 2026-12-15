@@ -23,6 +23,7 @@ from PyQt6.QtWidgets import QApplication, QMessageBox, QTabWidget
 from serialtransfer.app import create_application
 from serialtransfer.core.common import (
     TransferResult,
+    file_key,
     format_duration,
     format_transfer_summary,
 )
@@ -33,6 +34,7 @@ from serialtransfer.core.protocols.dpuart import (
     DpuartSender,
     encode_frame,
 )
+from serialtransfer.core.protocols.dpuart_batch import DpuartBatchSender
 from serialtransfer.core.protocols.kermit import KermitReceiver
 from serialtransfer.core.protocols.ymodem import YmodemReceiver
 from serialtransfer.core.protocols.zmodem import ZmodemReceiver
@@ -788,11 +790,11 @@ class TestUI(unittest.TestCase):
             dock.start_button.click()
             self.assertEqual(sends[-1], [str(first)])
 
-            dock.list_widget.item(1).setCheckState(Qt.CheckState.Checked)
+            dock.list_widget.topLevelItem(1).setCheckState(0, Qt.CheckState.Checked)
             self.assertEqual(states[-1][1], [])
             self.assertIn("共 2 个文件", dock.total_label.text())
 
-            dock.list_widget.setCurrentRow(0)
+            dock.list_widget.setCurrentItem(dock.list_widget.topLevelItem(0))
             dock._remove_selected()
             self.assertEqual(dock.paths, [str(second)])
             self.assertEqual(states[-1][0], [str(second)])
@@ -849,6 +851,140 @@ class TestUI(unittest.TestCase):
                 window.quick_dock.set_files(saved_paths, saved_unchecked)
                 window._save_settings()
         finally:
+            remove_temp_dir(temp)
+
+    def test_quick_send_row_actions(self):
+        """DPUART 列表的每行有发送/暂停/继续按钮，状态和信号能联动。"""
+        temp = make_temp_dir()
+        try:
+            first = temp / "a.bin"
+            first.write_bytes(b"a" * 100)
+            second = temp / "b.bin"
+            second.write_bytes(b"b" * 200)
+            third = temp / "c.bin"
+            third.write_bytes(b"c" * 300)
+            dock = QuickSendDock()
+            dock.set_protocol("dpuart")
+            dock.set_files([str(first), str(second), str(third)], [])
+            dock.set_job_states({
+                file_key(str(first)): {"state": "active", "error": ""},
+                file_key(str(second)): {"state": "paused", "error": ""},
+            })
+            dock.set_runtime_state(True, True, True)
+
+            self.assertFalse(dock.list_widget.isColumnHidden(1))
+            self.assertIn("发送中 1", dock.total_label.text())
+            self.assertIn("已暂停 1", dock.total_label.text())
+            row_a = dock._row_actions[file_key(str(first))]
+            row_b = dock._row_actions[file_key(str(second))]
+            row_c = dock._row_actions[file_key(str(third))]
+            self.assertFalse(row_a.send_button.isEnabled())
+            self.assertTrue(row_a.pause_button.isEnabled())
+            self.assertEqual(row_a.pause_button.text(), "暂停")
+            self.assertFalse(row_b.send_button.isEnabled())
+            self.assertTrue(row_b.pause_button.isEnabled())
+            self.assertEqual(row_b.pause_button.text(), "继续")
+            # 不在队列里的文件可以单独点击发送
+            self.assertTrue(row_c.send_button.isEnabled())
+            self.assertFalse(row_c.pause_button.isEnabled())
+
+            pauses = []
+            resumes = []
+            dock.file_pause_requested.connect(pauses.append)
+            dock.file_resume_requested.connect(resumes.append)
+            row_a.pause_button.click()
+            row_b.pause_button.click()
+            self.assertEqual(pauses, [str(first)])
+            self.assertEqual(resumes, [str(second)])
+
+            dock.set_protocol("zmodem")
+            self.assertTrue(dock.list_widget.isColumnHidden(1))
+            dock.close()
+        finally:
+            remove_temp_dir(temp)
+
+    def test_quick_send_file_while_dpuart_manager_active(self):
+        """发送器正在跑时，行内“发送”走追加队列而不是被“已有传输”拦住。"""
+        temp = make_temp_dir()
+        window = self.window
+        saved = (
+            window.quick_protocol,
+            list(window.upload_paths),
+            list(window.unchecked_paths),
+            list(window.dpuart_upload_paths),
+            list(window.dpuart_unchecked_paths),
+            window.transport,
+        )
+        original_manager = window._current_dpuart_manager
+        original_start = window._start_dpuart
+        try:
+            path = temp / "row.bin"
+            path.write_bytes(b"x" * 10)
+
+            class FakeManager:
+                def __init__(self):
+                    self.enqueued = []
+
+                def enqueue_files(self, paths):
+                    self.enqueued.extend(paths)
+                    return len(paths)
+
+                def job_states(self):
+                    return {}
+
+            manager = FakeManager()
+            window.transport = type("FakeTransport", (), {"is_open": True})()
+            window._current_dpuart_manager = lambda: manager
+            starts = []
+            window._start_dpuart = lambda paths: starts.append(paths)
+            window.quick_protocol = "dpuart"
+            window.quick_dock.set_protocol("dpuart")
+            window.quick_dock.set_files([str(path)], [])
+            window.quick_dock.set_runtime_state(True, True, True)
+
+            window._quick_send_file(str(path))
+            window._quick_send([str(path)])
+            self.assertEqual(manager.enqueued, [str(path), str(path)])
+            self.assertEqual(starts, [])
+        finally:
+            window._current_dpuart_manager = original_manager
+            window._start_dpuart = original_start
+            window.transport = saved[5]
+            window.quick_protocol = saved[0]
+            window.upload_paths = saved[1]
+            window.unchecked_paths = saved[2]
+            window.dpuart_upload_paths = saved[3]
+            window.dpuart_unchecked_paths = saved[4]
+            window.quick_dock.set_protocol(saved[0])
+            paths, unchecked = window._upload_fields(saved[0])
+            window.quick_dock.set_files(paths, unchecked)
+            window._save_settings()
+            window._update_actions()
+            remove_temp_dir(temp)
+
+    def test_start_dpuart_uses_batch_sender(self):
+        """DPUART 上传入口应创建多文件会话队列发送器。"""
+        temp = make_temp_dir()
+        window = self.window
+        original_start = window._start_session
+        try:
+            first = temp / "one.bin"
+            first.write_bytes(b"1")
+            second = temp / "two.bin"
+            second.write_bytes(b"2")
+            captured = []
+            window._start_session = (
+                lambda session, title, **kwargs: captured.append(session)
+            )
+            window._start_dpuart([str(first), str(second)])
+            self.assertEqual(len(captured), 1)
+            self.assertIsInstance(captured[0], DpuartBatchSender)
+            self.assertEqual(
+                set(captured[0].job_states()),
+                {file_key(str(first)), file_key(str(second))},
+            )
+        finally:
+            window._start_session = original_start
             remove_temp_dir(temp)
 
     def test_options(self):
