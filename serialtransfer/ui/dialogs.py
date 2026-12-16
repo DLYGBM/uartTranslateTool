@@ -53,6 +53,7 @@ from ..core.serial_transport import (
     available_ports,
     validate_baudrate,
 )
+from .aliases import prompt_alias
 
 
 class SerialSettingsDialog(QDialog):
@@ -486,8 +487,10 @@ class ZmodemUploadDialog(QDialog):
 
     def __init__(self, paths: list[str], remote_command: str, parent=None,
                  unchecked: Optional[Iterable[str]] = None,
-                 protocol: str = "zmodem") -> None:
+                 protocol: str = "zmodem",
+                 aliases: Optional[dict[str, str]] = None) -> None:
         super().__init__(parent)
+        path_list = list(paths)
         self.protocol = protocol if protocol in ("zmodem", "dpuart") else "zmodem"
         self.display_name = "DPUART" if self.protocol == "dpuart" else "ZMODEM"
         self.setWindowTitle(f"{self.display_name} 上传列表")
@@ -501,6 +504,14 @@ class ZmodemUploadDialog(QDialog):
         self.start_transfer = False
         # 上次被取消勾选的文件：再次打开窗口时保持未勾选，新加入的文件默认勾选
         self._unchecked_keys: set[str] = {_file_key(p) for p in (unchecked or ())}
+        #: file_key -> 列表显示别名（只影响显示，不改变实际发送文件名）
+        self._aliases: dict[str, str] = {}
+        allowed_keys = {_file_key(path) for path in path_list}
+        for value_path, value_alias in (aliases or {}).items():
+            key = _file_key(str(value_path))
+            alias = str(value_alias).strip()
+            if key in allowed_keys and alias:
+                self._aliases[key] = alias
 
         layout = QVBoxLayout(self)
         title = QLabel("待上传文件（勾选后按列表顺序发送）")
@@ -516,6 +527,13 @@ class ZmodemUploadDialog(QDialog):
         buttons = QVBoxLayout()
         add_btn = QPushButton("添加文件…")
         add_btn.clicked.connect(self._add_files)
+        self.alias_button = QPushButton("别名…")
+        self.alias_button.setToolTip(
+            "给选中的文件起别名，用来区分同名文件；也可以双击列表项设置。"
+            "别名只改变列表显示，不改变实际发送的文件名"
+        )
+        self.alias_button.setEnabled(False)
+        self.alias_button.clicked.connect(self._edit_selected_alias)
         remove_btn = QPushButton("移除")
         remove_btn.clicked.connect(self._remove_selected)
         clear_btn = QPushButton("清空")
@@ -526,7 +544,8 @@ class ZmodemUploadDialog(QDialog):
         up_btn.clicked.connect(lambda: self._move(-1))
         down_btn = QPushButton("下移")
         down_btn.clicked.connect(lambda: self._move(1))
-        for btn in (add_btn, remove_btn, clear_btn, self.select_all_button, up_btn, down_btn):
+        for btn in (add_btn, self.alias_button, remove_btn, clear_btn,
+                    self.select_all_button, up_btn, down_btn):
             btn.setMinimumWidth(96)
             buttons.addWidget(btn)
         buttons.addStretch(1)
@@ -585,10 +604,27 @@ class ZmodemUploadDialog(QDialog):
         bottom.addWidget(self.start_button)
         layout.addLayout(bottom)
 
-        for path in paths:
+        for path in path_list:
             self._append(path)
         self.list_widget.itemChanged.connect(self._on_item_changed)
+        self.list_widget.itemDoubleClicked.connect(self._on_item_double_clicked)
+        self.list_widget.currentItemChanged.connect(self._update_alias_button)
         self._update_total()
+
+    def _display_text(self, path: str) -> str:
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            size = 0
+        name = os.path.basename(path)
+        alias = self._aliases.get(_file_key(path))
+        if alias:
+            name = f"{alias}（{name}）"
+        return f"{name}    ({human_size(size)})"
+
+    def _tooltip_text(self, path: str) -> str:
+        alias = self._aliases.get(_file_key(path))
+        return f"别名：{alias}\n{path}" if alias else path
 
     def _append(self, path: str) -> None:
         if not os.path.isfile(path):
@@ -596,14 +632,13 @@ class ZmodemUploadDialog(QDialog):
         if path in self.paths:
             return
         self.paths.append(path)
-        size = os.path.getsize(path)
-        item = QListWidgetItem(f"{os.path.basename(path)}    ({human_size(size)})")
+        item = QListWidgetItem(self._display_text(path))
         item.setData(Qt.ItemDataRole.UserRole, path)
         item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
         state = (Qt.CheckState.Unchecked if _file_key(path) in self._unchecked_keys
                  else Qt.CheckState.Checked)
         item.setCheckState(state)
-        item.setToolTip(path)
+        item.setToolTip(self._tooltip_text(path))
         self.list_widget.addItem(item)
 
     def checked_paths(self) -> list[str]:
@@ -630,6 +665,47 @@ class ZmodemUploadDialog(QDialog):
                 result.append(str(path))
         return result
 
+    # ------------------------------------------------------------------
+    # 别名
+    # ------------------------------------------------------------------
+    def aliases(self) -> dict[str, str]:
+        """当前列表的别名：file_key -> 别名。"""
+        keys = {_file_key(path) for path in self.paths}
+        return {
+            key: alias for key, alias in self._aliases.items()
+            if key in keys
+        }
+
+    def _update_alias_button(self, *_args) -> None:
+        self.alias_button.setEnabled(self.list_widget.currentItem() is not None)
+
+    def _edit_selected_alias(self) -> None:
+        self._edit_alias_for_item(self.list_widget.currentItem())
+
+    def _on_item_double_clicked(self, item: QListWidgetItem) -> None:
+        self._edit_alias_for_item(item)
+
+    def _edit_alias_for_item(self, item: Optional[QListWidgetItem]) -> None:
+        if item is None:
+            return
+        path = item.data(Qt.ItemDataRole.UserRole)
+        if not path:
+            return
+        path = str(path)
+        key = _file_key(path)
+        current = self._aliases.get(key, "")
+        alias = prompt_alias(
+            self, path, current, self.paths, self._aliases
+        )
+        if alias is None or alias == current:
+            return
+        if alias:
+            self._aliases[key] = alias
+        else:
+            self._aliases.pop(key, None)
+        item.setText(self._display_text(path))
+        item.setToolTip(self._tooltip_text(path))
+
     def _on_item_changed(self, *_args) -> None:
         self._sync_unchecked()
         self._update_total()
@@ -648,16 +724,20 @@ class ZmodemUploadDialog(QDialog):
         row = self.list_widget.currentRow()
         if row < 0:
             return
+        self._aliases.pop(_file_key(self.paths[row]), None)
         self.list_widget.takeItem(row)
         del self.paths[row]
         self._sync_unchecked()
         self._update_total()
+        self._update_alias_button()
 
     def _clear(self) -> None:
         self.list_widget.clear()
         self.paths.clear()
+        self._aliases.clear()
         self._sync_unchecked()
         self._update_total()
+        self._update_alias_button()
 
     def _toggle_all(self) -> None:
         checked = self.checked_paths()
@@ -739,8 +819,12 @@ class DpuartUploadDialog(ZmodemUploadDialog):
     """DPUART 上传列表（与 ZMODEM 列表共用实现，但不显示远端命令）。"""
 
     def __init__(self, paths: list[str], parent=None,
-                 unchecked: Optional[Iterable[str]] = None) -> None:
-        super().__init__(paths, "", parent, unchecked=unchecked, protocol="dpuart")
+                 unchecked: Optional[Iterable[str]] = None,
+                 aliases: Optional[dict[str, str]] = None) -> None:
+        super().__init__(
+            paths, "", parent, unchecked=unchecked, protocol="dpuart",
+            aliases=aliases,
+        )
 
 
 class AsciiSendDialog(QDialog):
@@ -1262,6 +1346,9 @@ class HelpDialog(QDialog):
             面板和对应协议的“上传列表…”对话框共用同一份数据，改动会立即保存。ZMODEM 的“更多…”
             可设置远端启动命令，DPUART 的“更多…”管理自己的上传列表。DPUART 模式下每行还有
             单独的“发送”和“暂停/继续”按钮，可以只发某个文件或暂停某个文件后继续发其他文件。
+            在快速发送列表或“上传列表…”对话框中双击文件名，或选中文件后点“别名…”，可以给文件
+            起别名，列表中显示为“别名（原文件名）”，用来区分不同目录下的同名文件；别名只用于
+            列表显示，不改变实际发送的文件名，并随列表保存。
             DPUART 列表上传不弹进度窗口，每行文件名下方单独显示进度条，底部提供“全部暂停/全部继续”
             和“停止”。面板可用“窗口 → 显示快速发送面板”（Ctrl+Shift+L）显示或隐藏，右上角 × 也能关掉。</p>
             <h3>暂停 / 继续</h3>

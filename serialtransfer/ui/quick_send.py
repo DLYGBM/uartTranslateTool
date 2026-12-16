@@ -7,6 +7,9 @@ DPUART 模式下每个文件一行，行尾提供“发送”和“暂停/继续
 下方有独立的进度条。DPUART 的多会话发送器允许暂停一个文件后继续发送其他
 文件；列表上传时用这些行内进度代替弹出式进度窗口。ZMODEM 没有多会话能力，
 因此不显示逐文件按钮。
+
+每个文件还可以设置仅用于列表区分的别名（双击文件名或点“别名…”），
+适用于不同目录下出现同名文件的情况；实际发送时仍使用原文件路径和文件名。
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ from PyQt6.QtWidgets import (
 )
 
 from ..core.common import file_key, human_size
+from .aliases import prompt_alias
 
 # QTreeWidgetItem 的自定义数据角色：保存不带状态后缀的原始文件名/大小文本
 _BASE_TEXT_ROLE = int(Qt.ItemDataRole.UserRole) + 1
@@ -220,6 +224,8 @@ class QuickSendDock(QDockWidget):
         self.setAcceptDrops(True)
         self.paths: list[str] = []
         self._unchecked_keys: set[str] = set()
+        #: 文件路径键 -> 列表显示别名；只改变列表显示，不改变实际发送文件名
+        self._aliases: dict[str, str] = {}
         #: 连接状态、整体忙碌状态、当前是否为 DPUART 多文件发送
         self._connected = True
         self._busy = False
@@ -259,7 +265,8 @@ class QuickSendDock(QDockWidget):
         )
         self.list_widget.setToolTip(
             "勾选要批量发送的文件；DPUART 模式下每行可以单独发送、暂停/继续，"
-            "并在文件名下方显示该文件的进度条。也可以把文件直接拖到这个列表里。"
+            "并在文件名下方显示该文件的进度条。双击文件名可以设置别名，"
+            "用来区分同名文件；也可以把文件直接拖到这个列表里。"
         )
         header = self.list_widget.header()
         header.setStretchLastSection(False)
@@ -279,6 +286,13 @@ class QuickSendDock(QDockWidget):
         add_btn = QPushButton("添加…")
         add_btn.setToolTip("选择要加入快速发送的文件")
         add_btn.clicked.connect(self._add_files)
+        self.alias_button = QPushButton("别名…")
+        self.alias_button.setToolTip(
+            "给选中的文件起别名，用来区分同名文件；也可以双击文件名设置。"
+            "别名只改变列表显示，不改变实际发送的文件名"
+        )
+        self.alias_button.setEnabled(False)
+        self.alias_button.clicked.connect(self._edit_selected_alias)
         remove_btn = QPushButton("移除")
         remove_btn.clicked.connect(self._remove_selected)
         clear_btn = QPushButton("清空")
@@ -289,11 +303,12 @@ class QuickSendDock(QDockWidget):
         up_btn.clicked.connect(lambda: self._move(-1))
         down_btn = QPushButton("下移")
         down_btn.clicked.connect(lambda: self._move(1))
-        for col, btn in enumerate((add_btn, remove_btn, clear_btn)):
+        for col, btn in enumerate((add_btn, self.alias_button, remove_btn, clear_btn)):
             grid.addWidget(btn, 0, col)
         for col, btn in enumerate((self.select_all_button, up_btn, down_btn)):
             grid.addWidget(btn, 1, col)
-        for btn in (add_btn, remove_btn, clear_btn, self.select_all_button, up_btn, down_btn):
+        for btn in (add_btn, self.alias_button, remove_btn, clear_btn,
+                    self.select_all_button, up_btn, down_btn):
             btn.setMinimumHeight(26)
         layout.addLayout(grid)
 
@@ -330,6 +345,8 @@ class QuickSendDock(QDockWidget):
 
         self.setWidget(body)
         self.list_widget.itemChanged.connect(self._on_item_changed)
+        self.list_widget.itemDoubleClicked.connect(self._on_item_double_clicked)
+        self.list_widget.currentItemChanged.connect(self._update_alias_button)
         self._update_protocol_hint()
         self._update_total()
 
@@ -486,18 +503,42 @@ class QuickSendDock(QDockWidget):
     # ------------------------------------------------------------------
     # 数据
     # ------------------------------------------------------------------
-    def set_files(self, paths: Iterable[str], unchecked: Optional[Iterable[str]] = None) -> None:
-        """整体替换列表内容（打开对话框保存后同步用）。"""
+    def set_files(
+        self,
+        paths: Iterable[str],
+        unchecked: Optional[Iterable[str]] = None,
+        aliases: Optional[dict[str, str]] = None,
+    ) -> None:
+        """整体替换列表内容（打开对话框、切换协议或程序启动时同步用）。
+
+        ``aliases`` 是“路径 -> 别名”映射；键可以是原始路径或 ``file_key``。
+        不传时保留仍在列表中的文件别名。别名只用于列表显示。
+        """
+        path_list = list(paths)
+        keys = {file_key(path) for path in path_list}
+        if aliases is None:
+            self._aliases = {
+                key: alias for key, alias in self._aliases.items()
+                if key in keys
+            }
+        else:
+            self._aliases = {}
+            for path, alias in aliases.items():
+                key = file_key(str(path))
+                text = str(alias).strip()
+                if key in keys and text:
+                    self._aliases[key] = text
         self._unchecked_keys = {file_key(p) for p in (unchecked or ())}
         self.paths = []
         self._row_actions.clear()
         with QSignalBlocker(self.list_widget):
             self.list_widget.clear()
-            for path in paths:
+            for path in path_list:
                 self._append(path)
         self._refresh_row_actions()
         self._update_total()
         self.list_widget.doItemsLayout()
+        self._update_alias_button()
 
     def checked_paths(self) -> list[str]:
         """按列表顺序返回勾选的文件。"""
@@ -530,7 +571,11 @@ class QuickSendDock(QDockWidget):
             size = os.path.getsize(path)
         except OSError:
             size = 0
-        return f"{os.path.basename(path)}  ({human_size(size)})"
+        name = os.path.basename(path)
+        alias = self._aliases.get(file_key(path))
+        if alias:
+            name = f"{alias}（{name}）"
+        return f"{name}  ({human_size(size)})"
 
     def _append(self, path: str) -> None:
         if not os.path.isfile(path) or path in self.paths:
@@ -540,7 +585,7 @@ class QuickSendDock(QDockWidget):
         except OSError:
             return
         self.paths.append(path)
-        base_text = f"{os.path.basename(path)}  ({human_size(size)})"
+        base_text = self._display_base(path)
         item = QTreeWidgetItem([base_text, ""])
         item.setData(0, Qt.ItemDataRole.UserRole, path)
         item.setData(0, _BASE_TEXT_ROLE, base_text)
@@ -572,7 +617,8 @@ class QuickSendDock(QDockWidget):
         # 状态不拼到文件名后面，避免 320px 宽的面板把文件名和大小挤掉；
         # 状态通过颜色、按钮文字（暂停/继续）和提示显示。
         text = base_text
-        tooltip = path
+        alias = self._aliases.get(key)
+        tooltip = f"别名：{alias}\n{path}" if alias else path
         if state:
             tooltip += f"\n状态：{_STATE_LABELS.get(str(state), str(state))}"
             error = str(info.get("error") or "")
@@ -649,7 +695,72 @@ class QuickSendDock(QDockWidget):
         self._refresh_row_actions()
         self._update_total()
         self.list_widget.doItemsLayout()
+        self._update_alias_button()
         self._emit_state()
+
+    # ------------------------------------------------------------------
+    # 别名
+    # ------------------------------------------------------------------
+    def alias_map(self) -> dict[str, str]:
+        """当前列表的别名快照：file_key -> 别名。"""
+        return dict(self._aliases)
+
+    def alias_for(self, path: str) -> str:
+        return self._aliases.get(file_key(path), "")
+
+    def _item_for_path(self, path: str) -> Optional[QTreeWidgetItem]:
+        key = file_key(path)
+        for row in range(self.list_widget.topLevelItemCount()):
+            item = self.list_widget.topLevelItem(row)
+            value = item.data(0, Qt.ItemDataRole.UserRole)
+            if value and file_key(str(value)) == key:
+                return item
+        return None
+
+    def _update_alias_button(self, *_args) -> None:
+        self.alias_button.setEnabled(self.list_widget.currentItem() is not None)
+
+    def _edit_selected_alias(self) -> None:
+        self._edit_alias_for_item(self.list_widget.currentItem())
+
+    def _on_item_double_clicked(self, item: QTreeWidgetItem, column: int) -> None:
+        if column == 0:
+            self._edit_alias_for_item(item)
+
+    def _edit_alias_for_item(self, item: Optional[QTreeWidgetItem]) -> None:
+        if item is None:
+            return
+        path = item.data(0, Qt.ItemDataRole.UserRole)
+        if not path:
+            return
+        path = str(path)
+        key = file_key(path)
+        current = self._aliases.get(key, "")
+        alias = prompt_alias(
+            self, path, current, self.paths, self._aliases
+        )
+        if alias is None or alias == current:
+            return
+        self.set_alias(path, alias)
+
+    def set_alias(self, path: str, alias: str) -> bool:
+        """设置或清除别名（程序调用/测试用），并刷新列表、触发保存。"""
+        key = file_key(path)
+        item = self._item_for_path(path)
+        if item is None:
+            return False
+        text = str(alias).strip()
+        if text:
+            self._aliases[key] = text
+        else:
+            self._aliases.pop(key, None)
+        base_text = self._display_base(path)
+        with QSignalBlocker(self.list_widget):
+            item.setData(0, _BASE_TEXT_ROLE, base_text)
+        self._set_row_state(item, path)
+        self.list_widget.doItemsLayout()
+        self._emit_state()
+        return True
 
     def _state_blocks_edit(self, state: Optional[str]) -> bool:
         if state is None:
@@ -678,11 +789,13 @@ class QuickSendDock(QDockWidget):
         if path:
             key = file_key(str(path))
             self._row_actions.pop(key, None)
+            self._aliases.pop(key, None)
             # 批次已结束时允许移除；一并清掉该文件保留的完成状态。
             if is_dpuart and not self._dpuart_batch_active:
                 self._job_states.pop(key, None)
         del self.paths[row]
         self._update_total()
+        self._update_alias_button()
         self._emit_state()
 
     def _clear(self) -> None:
@@ -703,9 +816,11 @@ class QuickSendDock(QDockWidget):
             self.list_widget.clear()
         self._row_actions.clear()
         self.paths.clear()
+        self._aliases.clear()
         if is_dpuart and not self._dpuart_batch_active:
             self._job_states.clear()
         self._update_total()
+        self._update_alias_button()
         self._emit_state()
 
     def _toggle_all(self) -> None:

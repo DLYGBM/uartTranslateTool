@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from pathlib import Path
@@ -92,8 +93,10 @@ class MainWindow(QMainWindow):
         self.serial_config = self._load_serial_config()
         self.upload_paths: list[str] = self._load_upload_list("zmodem")
         self.unchecked_paths: list[str] = self._load_unchecked("zmodem")
+        self.upload_aliases: dict[str, str] = self._load_aliases("zmodem")
         self.dpuart_upload_paths: list[str] = self._load_upload_list("dpuart")
         self.dpuart_unchecked_paths: list[str] = self._load_unchecked("dpuart")
+        self.dpuart_aliases: dict[str, str] = self._load_aliases("dpuart")
         self.quick_protocol = "zmodem"
         saved_protocol = str(self.settings.value("window/quick_protocol", "zmodem") or "zmodem")
         if saved_protocol in ("zmodem", "dpuart"):
@@ -213,6 +216,40 @@ class MainWindow(QMainWindow):
         else:
             self.unchecked_paths = normalized
 
+    def _load_aliases(self, protocol: str = "zmodem") -> dict[str, str]:
+        """读取列表别名，返回 file_key -> 别名；文件已不存在的别名忽略。"""
+        raw = self.settings.value(f"{protocol}/aliases", "")
+        data: object = {}
+        if isinstance(raw, dict):
+            data = raw
+        elif isinstance(raw, str) and raw.strip():
+            try:
+                data = json.loads(raw)
+            except (TypeError, ValueError):
+                data = {}
+        result: dict[str, str] = {}
+        if not isinstance(data, dict):
+            return result
+        for value_path, value_alias in data.items():
+            if not isinstance(value_path, str) or not isinstance(value_alias, str):
+                continue
+            path = os.path.normpath(value_path)
+            alias = value_alias.strip()
+            if alias and os.path.isfile(path):
+                result[file_key(path)] = alias
+        return result
+
+    def _alias_fields(self, protocol: str) -> dict[str, str]:
+        if protocol == "dpuart":
+            return self.dpuart_aliases
+        return self.upload_aliases
+
+    def _set_aliases(self, protocol: str, aliases: dict[str, str]) -> None:
+        if protocol == "dpuart":
+            self.dpuart_aliases = aliases
+        else:
+            self.upload_aliases = aliases
+
     def _upload_fields(self, protocol: str) -> tuple[list[str], list[str]]:
         if protocol == "dpuart":
             return self.dpuart_upload_paths, self.dpuart_unchecked_paths
@@ -234,6 +271,15 @@ class MainWindow(QMainWindow):
             paths, unchecked = self._upload_fields(protocol)
             self.settings.setValue(f"{protocol}/upload_list", paths)
             self.settings.setValue(f"{protocol}/unchecked", unchecked)
+            aliases = self._alias_fields(protocol)
+            alias_data = {
+                path: aliases[file_key(path)]
+                for path in paths
+                if file_key(path) in aliases
+            }
+            self.settings.setValue(
+                f"{protocol}/aliases", json.dumps(alias_data, ensure_ascii=False)
+            )
         self.settings.setValue("window/quick_protocol", self.quick_protocol)
         self.settings.setValue("window/quick_dock", self.quick_dock.isVisible())
         self.settings.setValue("window/geometry", self.saveGeometry())
@@ -326,7 +372,9 @@ class MainWindow(QMainWindow):
         self.quick_dock = QuickSendDock(self)
         self.quick_dock.set_protocol(self.quick_protocol)
         paths, unchecked = self._upload_fields(self.quick_protocol)
-        self.quick_dock.set_files(paths, unchecked)
+        self.quick_dock.set_files(
+            paths, unchecked, self._alias_fields(self.quick_protocol)
+        )
         self.quick_dock.send_requested.connect(self._quick_send)
         self.quick_dock.file_send_requested.connect(self._quick_send_file)
         self.quick_dock.file_pause_requested.connect(self._quick_pause_file)
@@ -1192,6 +1240,7 @@ class MainWindow(QMainWindow):
         else:
             self.upload_paths = normalized
         self._remember_unchecked(unchecked, protocol=protocol)
+        self._set_aliases(protocol, self.quick_dock.alias_map())
         self._save_settings()
 
     def _quick_protocol_changed(self, protocol: str) -> None:
@@ -1199,7 +1248,7 @@ class MainWindow(QMainWindow):
             protocol = "zmodem"
         self.quick_protocol = protocol
         paths, unchecked = self._upload_fields(protocol)
-        self.quick_dock.set_files(paths, unchecked)
+        self.quick_dock.set_files(paths, unchecked, self._alias_fields(protocol))
         self.settings.setValue("window/quick_protocol", protocol)
 
     def _show_dpuart_quick_dock(self) -> None:
@@ -1354,9 +1403,16 @@ class MainWindow(QMainWindow):
             self.upload_paths = paths
             self._remember_unchecked(unchecked)
             self.options["remote_command"] = dialog.remote_command
+        allowed = {file_key(path) for path in paths}
+        aliases = {
+            key: alias
+            for key, alias in dialog.aliases().items()
+            if key in allowed
+        }
+        self._set_aliases(protocol, aliases)
         self._save_settings()
         if self.quick_dock.current_protocol() == protocol:
-            self.quick_dock.set_files(paths, unchecked)
+            self.quick_dock.set_files(paths, unchecked, aliases)
         return bool(dialog.start_transfer)
 
     def _open_quick_upload_list(self) -> None:
@@ -1368,6 +1424,7 @@ class MainWindow(QMainWindow):
                 self.dpuart_upload_paths,
                 self,
                 unchecked=self.dpuart_unchecked_paths,
+                aliases=self.dpuart_aliases,
             )
         else:
             dialog = ZmodemUploadDialog(
@@ -1375,6 +1432,7 @@ class MainWindow(QMainWindow):
                 self.options.get("remote_command", ""),
                 self,
                 unchecked=self.unchecked_paths,
+                aliases=self.upload_aliases,
             )
         if dialog.exec() != ZmodemUploadDialog.DialogCode.Accepted:
             # 取消：本次的添加、移出、勾选改动全部作废

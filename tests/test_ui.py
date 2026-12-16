@@ -18,7 +18,12 @@ os.environ["SERIALTRANSFER_CONFIG"] = str(BASE / ".tmp" / "ui_test_settings.ini"
 from PyQt6.QtCore import QMimeData, QPointF, Qt, QUrl
 from PyQt6.QtGui import QDropEvent, QPalette
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QMessageBox, QTabWidget
+from PyQt6.QtWidgets import (
+    QApplication,
+    QInputDialog,
+    QMessageBox,
+    QTabWidget,
+)
 
 from serialtransfer.app import create_application
 from serialtransfer.core.common import (
@@ -470,6 +475,7 @@ class TestUI(unittest.TestCase):
             window = self.window
             saved_paths = window.upload_paths
             saved_unchecked = window.unchecked_paths
+            saved_aliases = dict(window.upload_aliases)
             saved_command = window.options.get("remote_command", "")
             try:
                 self.assertFalse(window._save_upload_dialog(dialog))
@@ -483,6 +489,7 @@ class TestUI(unittest.TestCase):
             finally:
                 window.upload_paths = saved_paths
                 window._remember_unchecked(saved_unchecked)
+                window.upload_aliases = saved_aliases
                 window.options["remote_command"] = saved_command
                 window._save_settings()
         finally:
@@ -497,11 +504,13 @@ class TestUI(unittest.TestCase):
             second = temp / "d2.bin"
             second.write_bytes(b"y" * 200)
             dialog = DpuartUploadDialog(
-                [str(first), str(second)], unchecked=[str(second)]
+                [str(first), str(second)], unchecked=[str(second)],
+                aliases={str(first): "D 别名"},
             )
             self.assertEqual(dialog.protocol, "dpuart")
             self.assertEqual(dialog.windowTitle(), "DPUART 上传列表")
             self.assertEqual(dialog.checked_paths(), [str(first)])
+            self.assertIn("D 别名", dialog.list_widget.item(0).text())
 
             window = self.window
             saved = (
@@ -509,6 +518,8 @@ class TestUI(unittest.TestCase):
                 list(window.unchecked_paths),
                 list(window.dpuart_upload_paths),
                 list(window.dpuart_unchecked_paths),
+                dict(window.upload_aliases),
+                dict(window.dpuart_aliases),
             )
             try:
                 dialog._start()
@@ -516,6 +527,9 @@ class TestUI(unittest.TestCase):
                 self.assertTrue(window._save_upload_dialog(dialog))
                 self.assertEqual(window.dpuart_upload_paths, [str(first), str(second)])
                 self.assertEqual(window.dpuart_unchecked_paths, [str(second)])
+                self.assertEqual(
+                    window.dpuart_aliases.get(file_key(str(first))), "D 别名"
+                )
                 self.assertEqual(window.upload_paths, saved[0])
                 self.assertEqual(window.unchecked_paths, saved[1])
                 self.assertEqual(
@@ -524,9 +538,89 @@ class TestUI(unittest.TestCase):
                 self.assertEqual(window._load_unchecked("dpuart"), [str(second)])
             finally:
                 (window.upload_paths, window.unchecked_paths,
-                 window.dpuart_upload_paths, window.dpuart_unchecked_paths) = saved
+                 window.dpuart_upload_paths, window.dpuart_unchecked_paths) = saved[:4]
+                window.upload_aliases = saved[4]
+                window.dpuart_aliases = saved[5]
                 window._save_settings()
         finally:
+            remove_temp_dir(temp)
+
+    def test_upload_dialog_alias_edit_and_save(self):
+        """上传列表对话框也能起别名，保存后同步到快速发送列表和配置。"""
+        temp = make_temp_dir()
+        window = self.window
+        saved = (
+            window.quick_protocol,
+            list(window.upload_paths),
+            list(window.unchecked_paths),
+            dict(window.upload_aliases),
+            window.quick_dock.isVisible(),
+        )
+        try:
+            dir_a = temp / "a"
+            dir_b = temp / "b"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            first = dir_a / "same.bin"
+            second = dir_b / "same.bin"
+            first.write_bytes(b"a" * 20)
+            second.write_bytes(b"b" * 30)
+            window.quick_protocol = "zmodem"
+            window.quick_dock.set_protocol("zmodem")
+            window.quick_dock.set_files([], [], {})
+            window.quick_dock.setVisible(True)
+
+            dialog = ZmodemUploadDialog(
+                [str(first), str(second)], "",
+                aliases={str(first): "同名A"},
+            )
+            self.assertIn("同名A", dialog.list_widget.item(0).text())
+            self.assertFalse(dialog.alias_button.isEnabled())
+
+            dialog.list_widget.setCurrentRow(1)
+            self.assertTrue(dialog.alias_button.isEnabled())
+            with mock.patch.object(
+                QInputDialog, "getText", return_value=("同名B", True)
+            ):
+                dialog.alias_button.click()
+            self.assertIn("同名B", dialog.list_widget.item(1).text())
+            self.assertEqual(
+                dialog.aliases().get(file_key(str(second))), "同名B"
+            )
+
+            dialog.list_widget.setCurrentRow(0)
+            with mock.patch.object(
+                QInputDialog, "getText", return_value=("", True)
+            ):
+                dialog.list_widget.itemDoubleClicked.emit(
+                    dialog.list_widget.item(0)
+                )
+            self.assertIn("same.bin", dialog.list_widget.item(0).text())
+            self.assertNotIn("同名A", dialog.list_widget.item(0).text())
+
+            window._save_upload_dialog(dialog)
+            self.assertEqual(
+                window.upload_aliases.get(file_key(str(second))), "同名B"
+            )
+            self.assertNotIn(file_key(str(first)), window.upload_aliases)
+            self.assertEqual(window.quick_dock.alias_for(str(second)), "同名B")
+            self.assertEqual(
+                window._load_aliases("zmodem").get(file_key(str(second))),
+                "同名B",
+            )
+            dialog.close()
+        finally:
+            window.quick_protocol = saved[0]
+            window.upload_paths = saved[1]
+            window.unchecked_paths = saved[2]
+            window.upload_aliases = saved[3]
+            window.quick_dock.set_protocol(saved[0])
+            paths, unchecked = window._upload_fields(saved[0])
+            window.quick_dock.set_files(
+                paths, unchecked, window._alias_fields(saved[0])
+            )
+            window.quick_dock.setVisible(saved[4])
+            window._save_settings()
             remove_temp_dir(temp)
 
     def test_quick_send_switches_protocol_lists(self):
@@ -831,6 +925,159 @@ class TestUI(unittest.TestCase):
             r"QTreeWidget#quickSendList::item:selected\s*\{[^}]*"
             r"\bcolor\s*:\s*#111827",
         )
+
+    def test_quick_send_aliases_distinguish_same_name(self):
+        """同名文件可以起不同别名，按钮和双击都能编辑，删除文件会清别名。"""
+        temp = make_temp_dir()
+        try:
+            dir_a = temp / "a"
+            dir_b = temp / "b"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            first = dir_a / "same.bin"
+            second = dir_b / "same.bin"
+            first.write_bytes(b"a" * 100)
+            second.write_bytes(b"b" * 200)
+
+            dock = QuickSendDock()
+            states: list[tuple[list, list]] = []
+            dock.state_changed.connect(
+                lambda p, u: states.append((list(p), list(u)))
+            )
+            dock.set_protocol("dpuart")
+            dock.set_files(
+                [str(first), str(second)], [],
+                {str(first): "固件A"},
+            )
+            item_a = dock.list_widget.topLevelItem(0)
+            item_b = dock.list_widget.topLevelItem(1)
+            self.assertEqual(dock.alias_for(str(first)), "固件A")
+            self.assertEqual(dock.alias_for(str(second)), "")
+            self.assertIn("固件A", item_a.text(0))
+            self.assertIn("same.bin", item_a.text(0))
+            self.assertIn("same.bin", item_b.text(0))
+            self.assertFalse(dock.alias_button.isEnabled())
+
+            dock.list_widget.setCurrentItem(item_b)
+            self.assertTrue(dock.alias_button.isEnabled())
+            # 先输入已有别名应被拒绝，再输入新别名才生效
+            with mock.patch.object(
+                QInputDialog, "getText",
+                side_effect=[("固件A", True), ("固件B", True)],
+            ) as getter, mock.patch.object(
+                QMessageBox, "warning", return_value=QMessageBox.StandardButton.Ok
+            ) as warning:
+                dock.alias_button.click()
+            self.assertEqual(getter.call_count, 2)
+            self.assertEqual(warning.call_count, 1)
+            self.assertEqual(dock.alias_for(str(second)), "固件B")
+            self.assertIn("固件B", item_b.text(0))
+            self.assertEqual(states[-1][0], [str(first), str(second)])
+
+            # 双击文件名也可以编辑；留空会清除别名
+            dock.list_widget.setCurrentItem(item_a)
+            with mock.patch.object(
+                QInputDialog, "getText", return_value=("", True)
+            ):
+                dock.list_widget.itemDoubleClicked.emit(item_a, 0)
+            self.assertEqual(dock.alias_for(str(first)), "")
+            self.assertNotIn("固件A", item_a.text(0))
+            self.assertEqual(
+                dock.checked_paths(), [str(first), str(second)],
+                "别名不应改变实际发送路径",
+            )
+
+            # 双击按钮列不应弹出别名编辑
+            with mock.patch.object(
+                QInputDialog, "getText",
+                side_effect=AssertionError("按钮列不应触发别名编辑"),
+            ):
+                dock.list_widget.itemDoubleClicked.emit(item_b, 1)
+
+            # 移除/清空后别名一起清理
+            dock.list_widget.setCurrentItem(item_b)
+            dock._remove_selected()
+            self.assertEqual(dock.alias_for(str(second)), "")
+            dock._clear()
+            self.assertEqual(dock.alias_map(), {})
+            dock.close()
+        finally:
+            remove_temp_dir(temp)
+
+    def test_quick_send_aliases_persist(self):
+        """别名随列表保存，切换协议后仍能区分同名文件。"""
+        temp = make_temp_dir()
+        window = self.window
+        saved = (
+            window.quick_protocol,
+            list(window.upload_paths),
+            list(window.unchecked_paths),
+            dict(window.upload_aliases),
+            list(window.dpuart_upload_paths),
+            list(window.dpuart_unchecked_paths),
+            dict(window.dpuart_aliases),
+        )
+        try:
+            dir_a = temp / "a"
+            dir_b = temp / "b"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            first = dir_a / "same.bin"
+            second = dir_b / "same.bin"
+            first.write_bytes(b"a" * 10)
+            second.write_bytes(b"b" * 20)
+            window.quick_protocol = "zmodem"
+            window.upload_paths = [str(first), str(second)]
+            window.unchecked_paths = []
+            window.upload_aliases = {}
+            window.quick_dock.set_protocol("zmodem")
+            window.quick_dock.set_files(window.upload_paths, [], {})
+
+            for row, alias in ((0, "同名A"), (1, "同名B")):
+                window.quick_dock.list_widget.setCurrentItem(
+                    window.quick_dock.list_widget.topLevelItem(row)
+                )
+                with mock.patch.object(
+                    QInputDialog, "getText", return_value=(alias, True)
+                ):
+                    window.quick_dock.alias_button.click()
+
+            self.assertEqual(
+                window.upload_aliases.get(file_key(str(first))), "同名A"
+            )
+            self.assertEqual(
+                window.upload_aliases.get(file_key(str(second))), "同名B"
+            )
+            self.assertEqual(
+                window._load_aliases("zmodem").get(file_key(str(first))),
+                "同名A",
+            )
+            # 切换到 DPUART 再切回 ZMODEM，别名跟随各自列表恢复
+            window._quick_protocol_changed("dpuart")
+            window._quick_protocol_changed("zmodem")
+            self.assertEqual(window.quick_dock.alias_for(str(first)), "同名A")
+            self.assertEqual(window.quick_dock.alias_for(str(second)), "同名B")
+            texts = [
+                window.quick_dock.list_widget.topLevelItem(row).text(0)
+                for row in range(window.quick_dock.list_widget.topLevelItemCount())
+            ]
+            self.assertTrue(any("同名A" in text for text in texts))
+            self.assertTrue(any("同名B" in text for text in texts))
+        finally:
+            window.quick_protocol = saved[0]
+            window.upload_paths = saved[1]
+            window.unchecked_paths = saved[2]
+            window.upload_aliases = saved[3]
+            window.dpuart_upload_paths = saved[4]
+            window.dpuart_unchecked_paths = saved[5]
+            window.dpuart_aliases = saved[6]
+            window.quick_dock.set_protocol(saved[0])
+            paths, unchecked = window._upload_fields(saved[0])
+            window.quick_dock.set_files(
+                paths, unchecked, window._alias_fields(saved[0])
+            )
+            window._save_settings()
+            remove_temp_dir(temp)
 
     def test_quick_send_dock_in_window(self):
         """主窗口自带面板，改动会立刻落盘，并与上传列表共用同一份数据。"""
