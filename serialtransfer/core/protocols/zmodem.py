@@ -29,6 +29,7 @@ from ..common import (
     TransferTimeout,
     check_cancel,
     crc16,
+    file_key,
     human_size,
     safe_filename,
     unique_path,
@@ -380,21 +381,44 @@ class ZmodemSender(TransferSession):
         remote_command: str = "",
         handshake_timeout: float = 20.0,
         frame_size: int = DEFAULT_FRAME_SIZE,
+        names: Optional[dict[str, str]] = None,
     ) -> None:
         super().__init__(stream, progress, cancel)
         self.paths = [p for p in paths if os.path.isfile(p)]
+        self._remote_names: dict[str, str] = {}
+        for value_path, value_name in (names or {}).items():
+            key = file_key(str(value_path))
+            name = str(value_name).strip()
+            if name:
+                self._remote_names[key] = name
         self.remote_command = (remote_command or "").strip()
         self.handshake_timeout = handshake_timeout
         self.frame_size = max(256, min(4096, int(frame_size)))
         if not self.paths:
             raise TransferError("没有可发送的文件")
 
+    def _remote_name(self, path: str) -> str:
+        """接收端保存时使用的文件名：优先别名，否则原文件名。"""
+        return self._remote_names.get(file_key(path)) or os.path.basename(path)
+
+    def update_names(self, names: Optional[dict[str, str]]) -> None:
+        """替换别名表；尚未开始发送的文件会使用新名字。"""
+        updated: dict[str, str] = {}
+        for value_path, value_name in (names or {}).items():
+            key = file_key(str(value_path))
+            name = str(value_name).strip()
+            if name:
+                updated[key] = name
+        self._remote_names = updated
+
     def run(self) -> TransferResult:
         io = ZmodemIO(self.stream, self.cancel)
         sizes = [os.path.getsize(p) for p in self.paths]
         total = sum(sizes)
-        reporter = ProgressReporter(self.progress, total, os.path.basename(self.paths[0]),
-                                    index=1, count=len(self.paths))
+        reporter = ProgressReporter(
+            self.progress, total, self._remote_name(self.paths[0]),
+            index=1, count=len(self.paths),
+        )
         try:
             if self.remote_command:
                 command = self.remote_command
@@ -414,12 +438,13 @@ class ZmodemSender(TransferSession):
             sent_total = 0
             for index, (path, size) in enumerate(zip(self.paths, sizes), start=1):
                 self._check_cancel()
-                reporter.filename = os.path.basename(path)
+                remote_name = self._remote_name(path)
+                reporter.filename = remote_name
                 reporter.index = index
                 reporter.count = len(self.paths)
-                reporter.update(sent_total, f"发送 {os.path.basename(path)}", force=True)
+                reporter.update(sent_total, f"发送 {remote_name}", force=True)
                 self._send_file(io, path, size, reporter, sent_total, escape_controls,
-                                pipeline_frames)
+                                pipeline_frames, name=remote_name)
                 sent_total += size
 
             self._finish(io)
@@ -475,8 +500,9 @@ class ZmodemSender(TransferSession):
         base: int,
         escape_controls: bool,
         pipeline_frames: int = 1,
+        name: Optional[str] = None,
     ) -> None:
-        name = os.path.basename(path)
+        name = name or os.path.basename(path)
         mtime = int(os.path.getmtime(path))
         info = f"{name}\0{size} {mtime:o} 100644 0 0\0".encode("utf-8", errors="replace")
         # ZF0=ZCBIN，表示二进制传输（lrzsz 会读取该字节）

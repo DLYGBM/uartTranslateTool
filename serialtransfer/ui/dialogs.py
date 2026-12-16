@@ -504,7 +504,7 @@ class ZmodemUploadDialog(QDialog):
         self.start_transfer = False
         # 上次被取消勾选的文件：再次打开窗口时保持未勾选，新加入的文件默认勾选
         self._unchecked_keys: set[str] = {_file_key(p) for p in (unchecked or ())}
-        #: file_key -> 列表显示别名（只影响显示，不改变实际发送文件名）
+        #: file_key -> 别名（显示在列表中，并作为接收端保存的文件名）
         self._aliases: dict[str, str] = {}
         allowed_keys = {_file_key(path) for path in path_list}
         for value_path, value_alias in (aliases or {}).items():
@@ -530,7 +530,7 @@ class ZmodemUploadDialog(QDialog):
         self.alias_button = QPushButton("别名…")
         self.alias_button.setToolTip(
             "给选中的文件起别名，用来区分同名文件；也可以双击列表项设置。"
-            "别名只改变列表显示，不改变实际发送的文件名"
+            "别名会作为接收端保存的文件名"
         )
         self.alias_button.setEnabled(False)
         self.alias_button.clicked.connect(self._edit_selected_alias)
@@ -1347,8 +1347,9 @@ class HelpDialog(QDialog):
             可设置远端启动命令，DPUART 的“更多…”管理自己的上传列表。DPUART 模式下每行还有
             单独的“发送”和“暂停/继续”按钮，可以只发某个文件或暂停某个文件后继续发其他文件。
             在快速发送列表或“上传列表…”对话框中双击文件名，或选中文件后点“别名…”，可以给文件
-            起别名，列表中显示为“别名（原文件名）”，用来区分不同目录下的同名文件；别名只用于
-            列表显示，不改变实际发送的文件名，并随列表保存。
+            起别名，列表中显示为“别名（原文件名）”，用来区分不同目录下的同名文件。发送时别名
+            会作为接收端保存的文件名；如需保留扩展名，请在别名中一起填写（例如“固件A.bin”）。
+            别名随列表保存，重复或包含文件名非法字符时会被拒绝。
             DPUART 列表上传不弹进度窗口，每行文件名下方单独显示进度条，底部提供“全部暂停/全部继续”
             和“停止”。面板可用“窗口 → 显示快速发送面板”（Ctrl+Shift+L）显示或隐藏，右上角 × 也能关掉。</p>
             <h3>暂停 / 继续</h3>

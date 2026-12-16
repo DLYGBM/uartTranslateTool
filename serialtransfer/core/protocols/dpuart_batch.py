@@ -591,8 +591,11 @@ class DpuartBatchSender(TransferSession):
         packet_size: int = DEFAULT_PACKET_SIZE,
         start_timeout: float = 600.0,
         ack_timeout: float = 5.0,
+        names: Optional[dict[str, str]] = None,
     ) -> None:
         super().__init__(stream, None, None)
+        self._remote_names: dict[str, str] = {}
+        self._update_remote_names_locked(names)
         selected = list(paths) if paths is not None else ([path] if path else [])
         self.packet_size = max(128, min(16384, int(packet_size)))
         self.start_timeout = max(0.5, float(start_timeout))
@@ -655,6 +658,17 @@ class DpuartBatchSender(TransferSession):
     # ------------------------------------------------------------------
     # 队列维护
     # ------------------------------------------------------------------
+    def _update_remote_names_locked(
+        self, names: Optional[dict[str, str]]
+    ) -> None:
+        for value_path, value_name in (names or {}).items():
+            key = file_key(str(value_path))
+            name = str(value_name).strip()
+            if name:
+                self._remote_names[key] = name
+            else:
+                self._remote_names.pop(key, None)
+
     def _add_job_locked(self, path: str) -> bool:
         normalized = os.path.normpath(path)
         if not os.path.isfile(normalized):
@@ -672,6 +686,7 @@ class DpuartBatchSender(TransferSession):
             packet_size=self.packet_size,
             start_timeout=self.start_timeout,
             ack_timeout=self.ack_timeout,
+            names={key: self._remote_names[key]} if key in self._remote_names else None,
         )
         job = _DpuartJob(
             key=key, path=normalized, order=self._order, total=total,
@@ -689,12 +704,37 @@ class DpuartBatchSender(TransferSession):
         self._refresh_disconnect_safe_locked()
         return True
 
-    def enqueue_files(self, paths: list[str]) -> int:
-        """在传输进行中追加文件；返回实际加入队列的数量。"""
+    def update_names(self, names: Optional[dict[str, str]]) -> None:
+        """用最新别名表替换队列名称；尚未开始的文件会使用新名字。"""
+        updated: dict[str, str] = {}
+        for value_path, value_name in (names or {}).items():
+            key = file_key(str(value_path))
+            name = str(value_name).strip()
+            if name:
+                updated[key] = name
+        with self._cond:
+            self._remote_names = updated
+            for job in self._jobs.values():
+                if job.sender is not None:
+                    job.sender.set_remote_name(
+                        job.path, self._remote_names.get(job.key, "")
+                    )
+            self._cond.notify_all()
+
+    def enqueue_files(
+        self,
+        paths: list[str],
+        names: Optional[dict[str, str]] = None,
+    ) -> int:
+        """在传输进行中追加文件；返回实际加入队列的数量。
+
+        ``names`` 用于同时传入新加入文件在接收端使用的文件名（别名）。
+        """
         added = 0
         with self._cond:
             if self._closing or self.cancel.is_set():
                 return 0
+            self._update_remote_names_locked(names)
             for path in paths:
                 if self._add_job_locked(path):
                     added += 1

@@ -255,6 +255,17 @@ class MainWindow(QMainWindow):
             return self.dpuart_upload_paths, self.dpuart_unchecked_paths
         return self.upload_paths, self.unchecked_paths
 
+    def _aliases_for_paths(
+        self, protocol: str, paths: list[str]
+    ) -> dict[str, str]:
+        """只保留本次待发送文件的别名，避免把无关别名传给协议层。"""
+        allowed = {file_key(path) for path in paths}
+        return {
+            key: alias
+            for key, alias in self._alias_fields(protocol).items()
+            if key in allowed
+        }
+
     def _save_settings(self) -> None:
         cfg = self.serial_config
         self.settings.setValue("serial/port", cfg.port)
@@ -958,7 +969,12 @@ class MainWindow(QMainWindow):
         title = "ZMODEM 接收（自动）" if auto else "ZMODEM 接收"
         self._start_session(session, title, prebuffer=prebuffer, destination=directory)
 
-    def _start_zmodem_send(self, paths: list[str], remote_command: str) -> None:
+    def _start_zmodem_send(
+        self,
+        paths: list[str],
+        remote_command: str,
+        names: Optional[dict[str, str]] = None,
+    ) -> None:
         paths = [p for p in paths if os.path.isfile(p)]
         if not paths:
             QMessageBox.warning(self, "ZMODEM 上传", "没有有效的待上传文件。")
@@ -977,6 +993,7 @@ class MainWindow(QMainWindow):
                 remote_command=remote_command,
                 handshake_timeout=float(self.options.get("handshake_timeout", 20)),
                 frame_size=frame_size,
+                names=names,
             )
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "ZMODEM 上传", f"无法开始上传：{exc}")
@@ -1172,7 +1189,10 @@ class MainWindow(QMainWindow):
         self._start_dpuart(path)
 
     def _start_dpuart(
-        self, paths: str | list[str], show_dialog: bool = True
+        self,
+        paths: str | list[str],
+        show_dialog: bool = True,
+        names: Optional[dict[str, str]] = None,
     ) -> None:
         if isinstance(paths, str):
             paths = [paths]
@@ -1188,6 +1208,7 @@ class MainWindow(QMainWindow):
                 packet_size=packet_size,
                 start_timeout=600.0,
                 ack_timeout=self._dpuart_ack_timeout(packet_size),
+                names=names,
             )
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "DPUART 发送", f"无法开始发送：{exc}")
@@ -1240,7 +1261,16 @@ class MainWindow(QMainWindow):
         else:
             self.upload_paths = normalized
         self._remember_unchecked(unchecked, protocol=protocol)
-        self._set_aliases(protocol, self.quick_dock.alias_map())
+        aliases = self.quick_dock.alias_map()
+        self._set_aliases(protocol, aliases)
+        # 传输进行中修改别名时，让尚未开始发送的文件使用新名字。
+        session = (
+            getattr(self.worker, "session", None) if self.worker else None
+        )
+        if isinstance(session, DpuartBatchSender) and protocol == "dpuart":
+            session.update_names(aliases)
+        elif isinstance(session, ZmodemSender) and protocol == "zmodem":
+            session.update_names(aliases)
         self._save_settings()
 
     def _quick_protocol_changed(self, protocol: str) -> None:
@@ -1289,12 +1319,14 @@ class MainWindow(QMainWindow):
             self._dpuart_last_states = states
         self.quick_dock.set_job_states(states)
 
-    def _quick_append_dpuart(self, paths: list[str]) -> bool:
+    def _quick_append_dpuart(
+        self, paths: list[str], names: Optional[dict[str, str]] = None
+    ) -> bool:
         """当前已有 DPUART 多文件发送时，把文件追加到它的队列。"""
         manager = self._current_dpuart_manager()
         if manager is None:
             return False
-        added = manager.enqueue_files(list(paths))
+        added = manager.enqueue_files(list(paths), names=names)
         self._refresh_dpuart_jobs()
         if added == 0:
             QMessageBox.information(
@@ -1308,21 +1340,24 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "快速发送", "请先勾选要发送的文件。")
             return
         protocol = self.quick_dock.current_protocol()
+        names = self.quick_dock.alias_map()
         if protocol == "dpuart":
             manager = self._current_dpuart_manager()
             if manager is not None:
                 if not self.transport.is_open:
                     QMessageBox.warning(self, "DPUART 上传", "请先连接串口。")
                     return
-                self._quick_append_dpuart(list(paths))
+                self._quick_append_dpuart(list(paths), names=names)
                 return
             if not self._require_connection():
                 return
-            self._start_dpuart(list(paths), show_dialog=False)
+            self._start_dpuart(list(paths), show_dialog=False, names=names)
             return
         if not self._require_connection():
             return
-        self._start_zmodem_send(list(paths), self.options.get("remote_command", ""))
+        self._start_zmodem_send(
+            list(paths), self.options.get("remote_command", ""), names=names
+        )
 
     def _quick_send_file(self, path: str) -> None:
         """快速发送列表里点击某个文件的“发送”。"""
@@ -1331,16 +1366,17 @@ class MainWindow(QMainWindow):
         if not os.path.isfile(path):
             QMessageBox.warning(self, "DPUART 上传", f"文件不存在：\n{path}")
             return
+        names = self.quick_dock.alias_map()
         manager = self._current_dpuart_manager()
         if manager is not None:
             if not self.transport.is_open:
                 QMessageBox.warning(self, "DPUART 上传", "请先连接串口。")
                 return
-            self._quick_append_dpuart([path])
+            self._quick_append_dpuart([path], names=names)
             return
         if not self._require_connection():
             return
-        self._start_dpuart([path], show_dialog=False)
+        self._start_dpuart([path], show_dialog=False, names=names)
 
     def _quick_pause_file(self, path: str) -> None:
         manager = self._current_dpuart_manager()
@@ -1389,7 +1425,11 @@ class MainWindow(QMainWindow):
             )
             self._open_upload_list()
             return
-        self._start_zmodem_send(paths, self.options.get("remote_command", ""))
+        self._start_zmodem_send(
+            paths,
+            self.options.get("remote_command", ""),
+            names=self._aliases_for_paths("zmodem", paths),
+        )
 
     def _save_upload_dialog(self, dialog: ZmodemUploadDialog) -> bool:
         """保存上传列表的改动（列表、勾选、远端命令），返回是否要立即发送。"""
@@ -1443,11 +1483,12 @@ class MainWindow(QMainWindow):
         if not self._require_connection():
             return
         paths = list(dialog.selected)
+        names = self._aliases_for_paths(protocol, paths)
         if protocol == "dpuart":
             self._show_dpuart_quick_dock()
-            self._start_dpuart(paths, show_dialog=False)
+            self._start_dpuart(paths, show_dialog=False, names=names)
         else:
-            self._start_zmodem_send(paths, dialog.remote_command)
+            self._start_zmodem_send(paths, dialog.remote_command, names=names)
 
     def _open_upload_list(self) -> None:
         self._open_upload_dialog("zmodem")
@@ -1470,7 +1511,11 @@ class MainWindow(QMainWindow):
             self._open_dpuart_upload_list()
             return
         self._show_dpuart_quick_dock()
-        self._start_dpuart(paths, show_dialog=False)
+        self._start_dpuart(
+            paths,
+            show_dialog=False,
+            names=self._aliases_for_paths("dpuart", paths),
+        )
 
     def _send_script(self) -> None:
         if not self._require_connection():

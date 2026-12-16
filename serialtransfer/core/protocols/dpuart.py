@@ -46,6 +46,7 @@ from ..common import (
     TransferResult,
     TransferTimeout,
     check_cancel,
+    file_key,
     human_size,
     safe_filename,
     unique_path,
@@ -242,9 +243,10 @@ def _sha256_file(path: str) -> str:
     return digest.hexdigest()
 
 
-def _start_payload(path: str, digest: str) -> bytes:
-    name = os.path.basename(path).encode("utf-8", errors="replace")
-    return name + b"\0" + digest.encode("ascii")
+def _start_payload(path: str, digest: str, name: Optional[str] = None) -> bytes:
+    filename = name or os.path.basename(path)
+    encoded_name = filename.encode("utf-8", errors="replace")
+    return encoded_name + b"\0" + digest.encode("ascii")
 
 
 def _parse_start_payload(payload: bytes) -> tuple[str, str]:
@@ -285,8 +287,15 @@ class DpuartSender(TransferSession):
         cancel: Optional[threading.Event] = None,
         session_id: Optional[int] = None,
         paths: Optional[list[str]] = None,
+        names: Optional[dict[str, str]] = None,
     ) -> None:
         super().__init__(stream, progress, cancel)
+        self._remote_names: dict[str, str] = {}
+        for value_path, value_name in (names or {}).items():
+            key = file_key(str(value_path))
+            name = str(value_name).strip()
+            if name:
+                self._remote_names[key] = name
         selected = list(paths) if paths is not None else ([path] if path else [])
         self.paths = [p for p in selected if os.path.isfile(p)]
         if not self.paths:
@@ -353,6 +362,19 @@ class DpuartSender(TransferSession):
             except Exception:
                 pass
 
+    def _remote_name(self, path: str) -> str:
+        """发送给接收端的文件名：优先使用别名，否则使用原文件名。"""
+        return self._remote_names.get(file_key(path)) or os.path.basename(path)
+
+    def set_remote_name(self, path: str, name: str) -> None:
+        """更新某个文件在接收端使用的文件名；空名字恢复原文件名。"""
+        key = file_key(path)
+        text = str(name).strip()
+        if text:
+            self._remote_names[key] = text
+        else:
+            self._remote_names.pop(key, None)
+
     def _best_effort_cancel(self) -> None:
         if not self._stream_is_open():
             return
@@ -378,8 +400,9 @@ class DpuartSender(TransferSession):
                     digest = _sha256_file(path)
                 except OSError as exc:
                     raise TransferError(f"无法读取文件：{exc}") from exc
+                remote_name = self._remote_name(path)
                 reporter = ProgressReporter(
-                    self.progress, size, os.path.basename(path),
+                    self.progress, size, remote_name,
                     index=index, count=count,
                 )
                 reporter.update(
@@ -387,7 +410,7 @@ class DpuartSender(TransferSession):
                     "等待 DPUART 接收方…" if index == 1 else f"准备发送第 {index} 个文件…",
                     force=True,
                 )
-                self._start_handshake(path, size, digest)
+                self._start_handshake(path, size, digest, remote_name)
                 offset = 0
                 try:
                     with open(path, "rb") as fh:
@@ -432,9 +455,13 @@ class DpuartSender(TransferSession):
     # 握手
     # ------------------------------------------------------------------
     def _start_handshake(
-        self, path: str, size: int, digest: str
+        self,
+        path: str,
+        size: int,
+        digest: str,
+        remote_name: Optional[str] = None,
     ) -> None:
-        payload = _start_payload(path, digest)
+        payload = _start_payload(path, digest, remote_name)
         deadline = time.monotonic() + self.start_timeout
         next_send = 0.0
         while time.monotonic() < deadline:

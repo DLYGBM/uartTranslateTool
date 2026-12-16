@@ -119,6 +119,23 @@ class TestZmodem(unittest.TestCase):
         self.assertEqual(tx.bytes_transferred, sum(p.stat().st_size for p in self.files))
         self.assertEqual(rx.frame_errors, 0)
 
+    def test_receiver_saves_with_alias_name(self):
+        """发送端别名应作为接收端文件名，而不是原文件名。"""
+        out = self.dir / "alias_out"
+        out.mkdir()
+        source = self.files[3]
+        rx, tx = run_pair(
+            lambda s: ZmodemReceiver(s, str(out), start_timeout=10),
+            lambda s: ZmodemSender(
+                s, [str(source)], handshake_timeout=10,
+                names={str(source): "别名文件.bin"},
+            ),
+            timeout=60,
+        )
+        self.assertTrue((out / "别名文件.bin").exists())
+        self.assertFalse((out / source.name).exists())
+        self.assertEqual(sha256(out / "别名文件.bin"), sha256(source))
+
     def test_auto_command(self):
         """模拟远端 shell：收到 rz 命令后启动接收。"""
         out = self.dir / "out2"

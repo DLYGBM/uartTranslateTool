@@ -342,6 +342,80 @@ class TestDpuartMultiSession(unittest.TestCase):
                     thread.join(2.0)
             pipe.close()
 
+    def test_alias_names_initial_and_appended_files(self):
+        """初始文件和传输中追加的文件都应使用别名作为接收端文件名。"""
+        dir_a = self.dir / "a"
+        dir_b = self.dir / "b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        first = dir_a / "same.bin"
+        second = dir_b / "same.bin"
+        first.write_bytes(os.urandom(250_000))
+        second.write_bytes(os.urandom(40_000))
+        pipe = MemoryPipe()
+        sender = DpuartBatchSender(
+            SlowingStream(pipe.b), paths=[str(first)],
+            packet_size=1024, start_timeout=5, ack_timeout=2,
+            names={str(first): "初始别名.bin"},
+        )
+        receiver = DpuartBatchReceiver(
+            pipe.a, str(self.out), start_timeout=5, idle_grace=0.3,
+        )
+        results = {}
+        errors = {}
+        threads = []
+
+        def runner(name, session):
+            try:
+                results[name] = session.run()
+            except BaseException as exc:  # noqa: BLE001
+                errors[name] = exc
+
+        for name, session in (("rx", receiver), ("tx", sender)):
+            thread = threading.Thread(
+                target=runner, args=(name, session), daemon=True
+            )
+            thread.start()
+            threads.append(thread)
+        try:
+            _wait(
+                lambda: sender.job_states().get(file_key(str(first)), {})
+                .get("transferred", 0) > 0,
+                message="初始别名文件没有开始发送",
+            )
+            self.assertEqual(
+                sender.enqueue_files(
+                    [str(second)], names={str(second): "追加别名.bin"}
+                ),
+                1,
+            )
+            # 文件还没开始时修改别名，接收端应使用最新名字
+            sender.update_names({
+                str(first): "初始别名.bin",
+                str(second): "改名后别名.bin",
+            })
+            for thread in threads:
+                thread.join(15)
+            self.assertFalse(errors, errors)
+            self.assertTrue((self.out / "初始别名.bin").exists())
+            self.assertTrue((self.out / "改名后别名.bin").exists())
+            self.assertFalse((self.out / "追加别名.bin").exists())
+            self.assertFalse((self.out / "same.bin").exists())
+            self.assertEqual(
+                (self.out / "初始别名.bin").read_bytes(), first.read_bytes()
+            )
+            self.assertEqual(
+                (self.out / "改名后别名.bin").read_bytes(), second.read_bytes()
+            )
+            self.assertEqual(len(results["rx"].files), 2)
+        finally:
+            if any(thread.is_alive() for thread in threads):
+                sender.request_cancel()
+                receiver.request_cancel()
+                for thread in threads:
+                    thread.join(2.0)
+            pipe.close()
+
     def test_old_receiver_does_not_get_new_session_while_paused(self):
         """对端是旧单会话接收端时，暂停期间新文件保持排队而不是误发。"""
         first = self.dir / "legacy_a.bin"

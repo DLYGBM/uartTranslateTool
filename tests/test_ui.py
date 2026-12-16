@@ -53,6 +53,7 @@ from serialtransfer.ui.dialogs import (
     TransferDialog,
     ZmodemUploadDialog,
 )
+from serialtransfer.ui.aliases import alias_error
 from serialtransfer.ui.main_window import MainWindow
 from serialtransfer.ui.quick_send import _PROGRESS_ROLE, QuickSendDock
 from serialtransfer.ui.terminal import TerminalView
@@ -750,6 +751,8 @@ class TestUI(unittest.TestCase):
             list(window.unchecked_paths),
             list(window.dpuart_upload_paths),
             list(window.dpuart_unchecked_paths),
+            dict(window.upload_aliases),
+            dict(window.dpuart_aliases),
         )
         names = ("_require_connection", "_start_dpuart", "_start_zmodem_send")
         originals = {name: getattr(window, name) for name in names}
@@ -762,30 +765,39 @@ class TestUI(unittest.TestCase):
             window.unchecked_paths = []
             window.dpuart_upload_paths = [str(dfile)]
             window.dpuart_unchecked_paths = []
+            z_alias = {file_key(str(zfile)): "Z 别名.bin"}
+            d_alias = {file_key(str(dfile)): "D 别名.bin"}
             calls = []
             window._require_connection = lambda: True
             window._start_dpuart = lambda paths, **kwargs: calls.append(
-                ("dpuart", list(paths), kwargs.get("show_dialog", True))
+                ("dpuart", list(paths), kwargs.get("show_dialog", True),
+                 kwargs.get("names"))
             )
-            window._start_zmodem_send = lambda paths, command: calls.append(
-                ("zmodem", list(paths))
+            window._start_zmodem_send = lambda paths, command, **kwargs: calls.append(
+                ("zmodem", list(paths), kwargs.get("names"))
             )
 
             window.quick_dock.set_protocol("dpuart")
             window.quick_protocol = "dpuart"
-            window.quick_dock.set_files(window.dpuart_upload_paths[:], [])
+            window.quick_dock.set_files(window.dpuart_upload_paths[:], [], d_alias)
             window._quick_send([str(dfile)])
-            self.assertEqual(calls[-1], ("dpuart", [str(dfile)], False))
+            self.assertEqual(
+                calls[-1], ("dpuart", [str(dfile)], False, d_alias)
+            )
 
-            # 行内“发送”同样不弹进度窗口
+            # 行内“发送”同样不弹进度窗口，并携带别名
             window._quick_send_file(str(dfile))
-            self.assertEqual(calls[-1], ("dpuart", [str(dfile)], False))
+            self.assertEqual(
+                calls[-1], ("dpuart", [str(dfile)], False, d_alias)
+            )
 
             window.quick_dock.set_protocol("zmodem")
             window.quick_protocol = "zmodem"
-            window.quick_dock.set_files(window.upload_paths[:], [])
+            window.quick_dock.set_files(window.upload_paths[:], [], z_alias)
             window._quick_send([str(zfile)])
-            self.assertEqual(calls[-1], ("zmodem", [str(zfile)]))
+            self.assertEqual(
+                calls[-1], ("zmodem", [str(zfile)], z_alias)
+            )
         finally:
             for name, func in originals.items():
                 setattr(window, name, func)
@@ -794,9 +806,13 @@ class TestUI(unittest.TestCase):
             window.unchecked_paths = saved[2]
             window.dpuart_upload_paths = saved[3]
             window.dpuart_unchecked_paths = saved[4]
+            window.upload_aliases = saved[5]
+            window.dpuart_aliases = saved[6]
             window.quick_dock.set_protocol(saved[0])
             paths, unchecked = window._upload_fields(saved[0])
-            window.quick_dock.set_files(paths, unchecked)
+            window.quick_dock.set_files(
+                paths, unchecked, window._alias_fields(saved[0])
+            )
             window._save_settings()
             remove_temp_dir(temp)
 
@@ -866,6 +882,50 @@ class TestUI(unittest.TestCase):
                 window.upload_paths = saved_paths
                 window.unchecked_paths = saved_unchecked
         finally:
+            remove_temp_dir(temp)
+
+    def test_start_zmodem_upload_passes_alias_names(self):
+        """菜单“启动 Zmodem 上传”只发送勾选项，并携带对应别名。"""
+        temp = make_temp_dir()
+        window = self.window
+        saved = (
+            list(window.upload_paths),
+            list(window.unchecked_paths),
+            dict(window.upload_aliases),
+        )
+        original_require = window._require_connection
+        original_start = window._start_zmodem_send
+        try:
+            first = temp / "first.bin"
+            first.write_bytes(b"a")
+            second = temp / "second.bin"
+            second.write_bytes(b"b")
+            window.upload_paths = [str(first), str(second)]
+            window.unchecked_paths = [str(second)]
+            window.upload_aliases = {
+                file_key(str(first)): "Z 列表别名.bin",
+                file_key(str(second)): "不该发送.bin",
+            }
+            calls = []
+            window._require_connection = lambda: True
+            window._start_zmodem_send = (
+                lambda paths, command, **kwargs: calls.append(
+                    (list(paths), kwargs.get("names"))
+                )
+            )
+            window._start_zmodem_upload()
+            self.assertEqual(
+                calls,
+                [([str(first)],
+                  {file_key(str(first)): "Z 列表别名.bin"})],
+            )
+        finally:
+            window._require_connection = original_require
+            window._start_zmodem_send = original_start
+            window.upload_paths = saved[0]
+            window.unchecked_paths = saved[1]
+            window.upload_aliases = saved[2]
+            window._save_settings()
             remove_temp_dir(temp)
 
     def test_quick_send_dock(self):
@@ -957,6 +1017,26 @@ class TestUI(unittest.TestCase):
             self.assertIn("same.bin", item_a.text(0))
             self.assertIn("same.bin", item_b.text(0))
             self.assertFalse(dock.alias_button.isEnabled())
+            # 别名是接收端文件名：不能与其他文件的接收名重复，也不能含路径分隔符
+            self.assertTrue(
+                alias_error(
+                    str(first), "same.bin",
+                    [str(first), str(second)], {},
+                )
+            )
+            self.assertTrue(
+                alias_error(
+                    str(first), "a/b.bin",
+                    [str(first), str(second)], {},
+                )
+            )
+            self.assertEqual(
+                alias_error(
+                    str(first), "新名字.bin",
+                    [str(first), str(second)], {},
+                ),
+                "",
+            )
 
             dock.list_widget.setCurrentItem(item_b)
             self.assertTrue(dock.alias_button.isEnabled())
@@ -1264,9 +1344,11 @@ class TestUI(unittest.TestCase):
             class FakeManager:
                 def __init__(self):
                     self.enqueued = []
+                    self.names = []
 
-                def enqueue_files(self, paths):
+                def enqueue_files(self, paths, names=None):
                     self.enqueued.extend(paths)
+                    self.names.append(dict(names or {}))
                     return len(paths)
 
                 def job_states(self):
@@ -1276,15 +1358,17 @@ class TestUI(unittest.TestCase):
             window.transport = type("FakeTransport", (), {"is_open": True})()
             window._current_dpuart_manager = lambda: manager
             starts = []
-            window._start_dpuart = lambda paths: starts.append(paths)
+            window._start_dpuart = lambda paths, **kwargs: starts.append(paths)
             window.quick_protocol = "dpuart"
             window.quick_dock.set_protocol("dpuart")
-            window.quick_dock.set_files([str(path)], [])
+            row_alias = {file_key(str(path)): "行别名.bin"}
+            window.quick_dock.set_files([str(path)], [], row_alias)
             window.quick_dock.set_runtime_state(True, True, True)
 
             window._quick_send_file(str(path))
             window._quick_send([str(path)])
             self.assertEqual(manager.enqueued, [str(path), str(path)])
+            self.assertEqual(manager.names, [row_alias, row_alias])
             self.assertEqual(starts, [])
         finally:
             window._current_dpuart_manager = original_manager
@@ -1385,6 +1469,7 @@ class TestUI(unittest.TestCase):
             list(window.dpuart_upload_paths),
             list(window.dpuart_unchecked_paths),
             window.quick_dock.isVisible(),
+            dict(window.dpuart_aliases),
         )
         original_require = window._require_connection
         original_start = window._start_dpuart
@@ -1393,17 +1478,22 @@ class TestUI(unittest.TestCase):
             path.write_bytes(b"x" * 10)
             window.dpuart_upload_paths = [str(path)]
             window.dpuart_unchecked_paths = []
+            window.dpuart_aliases = {file_key(str(path)): "菜单别名.bin"}
             window.quick_protocol = "zmodem"
             window.quick_dock.set_protocol("zmodem")
             calls = []
             window._require_connection = lambda: True
             window._start_dpuart = (
-                lambda paths, show_dialog=True: calls.append(
-                    (list(paths), show_dialog)
+                lambda paths, show_dialog=True, **kwargs: calls.append(
+                    (list(paths), show_dialog, kwargs.get("names"))
                 )
             )
             window._start_dpuart_upload()
-            self.assertEqual(calls, [([str(path)], False)])
+            self.assertEqual(
+                calls,
+                [([str(path)], False,
+                  {file_key(str(path)): "菜单别名.bin"})],
+            )
             self.assertEqual(window.quick_dock.current_protocol(), "dpuart")
         finally:
             window._require_connection = original_require
@@ -1413,9 +1503,12 @@ class TestUI(unittest.TestCase):
             window.unchecked_paths = saved[2]
             window.dpuart_upload_paths = saved[3]
             window.dpuart_unchecked_paths = saved[4]
+            window.dpuart_aliases = saved[6]
             window.quick_dock.set_protocol(saved[0])
             paths, unchecked = window._upload_fields(saved[0])
-            window.quick_dock.set_files(paths, unchecked)
+            window.quick_dock.set_files(
+                paths, unchecked, window._alias_fields(saved[0])
+            )
             window.quick_dock.setVisible(saved[5])
             window._save_settings()
             remove_temp_dir(temp)

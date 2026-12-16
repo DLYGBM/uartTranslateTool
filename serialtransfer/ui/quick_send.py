@@ -8,8 +8,8 @@ DPUART 模式下每个文件一行，行尾提供“发送”和“暂停/继续
 文件；列表上传时用这些行内进度代替弹出式进度窗口。ZMODEM 没有多会话能力，
 因此不显示逐文件按钮。
 
-每个文件还可以设置仅用于列表区分的别名（双击文件名或点“别名…”），
-适用于不同目录下出现同名文件的情况；实际发送时仍使用原文件路径和文件名。
+每个文件还可以设置别名（双击文件名或点“别名…”），既用于在列表里区分
+同名文件，也作为接收端保存的文件名；本地仍按原文件路径读取。
 """
 
 from __future__ import annotations
@@ -224,7 +224,7 @@ class QuickSendDock(QDockWidget):
         self.setAcceptDrops(True)
         self.paths: list[str] = []
         self._unchecked_keys: set[str] = set()
-        #: 文件路径键 -> 列表显示别名；只改变列表显示，不改变实际发送文件名
+        #: 文件路径键 -> 别名；显示在列表中，并作为接收端保存的文件名
         self._aliases: dict[str, str] = {}
         #: 连接状态、整体忙碌状态、当前是否为 DPUART 多文件发送
         self._connected = True
@@ -289,7 +289,7 @@ class QuickSendDock(QDockWidget):
         self.alias_button = QPushButton("别名…")
         self.alias_button.setToolTip(
             "给选中的文件起别名，用来区分同名文件；也可以双击文件名设置。"
-            "别名只改变列表显示，不改变实际发送的文件名"
+            "别名会作为接收端保存的文件名"
         )
         self.alias_button.setEnabled(False)
         self.alias_button.clicked.connect(self._edit_selected_alias)
@@ -512,7 +512,7 @@ class QuickSendDock(QDockWidget):
         """整体替换列表内容（打开对话框、切换协议或程序启动时同步用）。
 
         ``aliases`` 是“路径 -> 别名”映射；键可以是原始路径或 ``file_key``。
-        不传时保留仍在列表中的文件别名。别名只用于列表显示。
+        不传时保留仍在列表中的文件别名。
         """
         path_list = list(paths)
         keys = {file_key(path) for path in path_list}
